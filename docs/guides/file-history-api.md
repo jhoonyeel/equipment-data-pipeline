@@ -1,18 +1,18 @@
 # 파일 이력·롤백 API
 
-운영자는 서버에 수집된 파일과 버전·이력을 확인하고 서버의 활성 버전을 되돌릴 수 있다. Agent가 사용하는 키와 별개의 `X-Operator-Key`로 인증한다. Compose의 기본값 `local-operator-key`는 로컬 개발용이며 `OPERATOR_API_KEY`로 바꿀 수 있다. 사용자 로그인과 계정 관리는 대시보드 작업에서 다룬다.
+운영자는 서버에 수집된 파일과 버전·이력을 확인하고 서버의 활성 버전을 되돌릴 수 있다. 대시보드 API는 사용자 인증 없이 접근하므로 신뢰할 수 있는 로컬 환경에서 실행한다.
 
 ## 조회
 
 ```bash
 # 장비별 파일과 활성 버전
-curl -H 'X-Operator-Key: local-operator-key' 'http://127.0.0.1:8000/api/files/?equipment=eqA'
+curl 'http://127.0.0.1:8000/api/files/?equipment=eqA'
 
 # 파일 ID에 대한 버전과 생성·수정·삭제·롤백 이력
-curl -H 'X-Operator-Key: local-operator-key' 'http://127.0.0.1:8000/api/files/1/'
+curl 'http://127.0.0.1:8000/api/files/1/'
 
 # 해당 파일의 보존 버전 내용
-curl -H 'X-Operator-Key: local-operator-key' 'http://127.0.0.1:8000/api/files/1/versions/1/content/' --output restored-file
+curl 'http://127.0.0.1:8000/api/files/1/versions/1/content/' --output restored-file
 ```
 
 숫자는 조회 결과의 파일 ID와 버전 ID로 바꾼다. 삭제된 파일도 조회된다. `source_state`는 서버에 반영된 마지막 원본 이벤트를 기준으로 `present`, `deleted`, `unknown`을 나타낸다. 최초 작업이 처리되기 전에는 활성 버전이 없어도 삭제로 판단하지 않으며, 서버 롤백은 장비 원본의 삭제 상태를 바꾸지 않는다. 버전별 `available`은 보존 경로에 파일이 있는지 나타낸다.
@@ -23,7 +23,6 @@ curl -H 'X-Operator-Key: local-operator-key' 'http://127.0.0.1:8000/api/files/1/
 
 ```bash
 curl -X POST 'http://127.0.0.1:8000/api/files/1/rollbacks/' \
-  -H 'X-Operator-Key: local-operator-key' \
   -H 'Content-Type: application/json' \
   -d '{"request_id":"00000000-0000-4000-8000-000000000001","version_id":1}'
 ```

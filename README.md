@@ -24,7 +24,7 @@ npm ci
 npm run dev
 ```
 
-브라우저에서 `http://localhost:5173`에 접속합니다. 로컬 시연 계정은 `operator` / `local-dashboard-password`입니다.
+브라우저에서 `http://localhost:5173`에 접속합니다.
 
 파일 변경 시연 (각각 별도 터미널에서 실행):
 

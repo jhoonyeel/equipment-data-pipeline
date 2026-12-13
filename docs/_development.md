@@ -66,7 +66,7 @@ docker compose run --rm server python manage.py test ingestion
 
 ## 대시보드
 
-서버와 Worker를 `docker compose up -d --build`로 실행한 뒤 `cd dashboard && npm ci && npm run dev`로 브라우저에서 `http://localhost:5173`에 접속한다. 로컬 계정은 `operator` / `local-dashboard-password`이며 `DASHBOARD_PASSWORD`로 변경한다. 운영 환경에서는 `DJANGO_SECRET_KEY`를 변경하고 HTTPS를 적용한 뒤 `DASHBOARD_COOKIE_SECURE=true`로 설정한다. 테스트는 `npm test`, 정적 검사는 `npm run lint`, 포맷 확인은 `npm run format:check`, 빌드는 `npm run build`다. Agent의 상태 보고는 15초 간격이며 45초 동안 보고가 없으면 연결이 확인되지 않은 것으로 표시한다.
+서버와 Worker를 `docker compose up -d --build`로 실행한 뒤 `cd dashboard && npm ci && npm run dev`로 브라우저에서 `http://localhost:5173`에 접속한다. 대시보드 조회·롤백에는 인증이 없으므로 신뢰할 수 있는 로컬 환경에서 실행한다. 테스트는 `npm test`, 정적 검사는 `npm run lint`, 포맷 확인은 `npm run format:check`, 빌드는 `npm run build`다. Agent의 상태 보고는 15초 간격이며 45초 동안 보고가 없으면 연결이 확인되지 않은 것으로 표시한다.
 
 ## 대시보드 E2E 검증
 
@@ -116,7 +116,6 @@ python3 scripts/demo_stress.py
 
 ```bash
 python3 scripts/verify_file_formats.py
-# 필요할 때 OPERATOR_API_KEY 환경 변수를 서버의 운영자 키와 맞춘다.
 ```
 
 CSV·TXT·TMP·BIN·JSON·이미지·압축 파일 등 대표 확장자 27종과 확장자 없는 파일을 생성·수정·삭제한다. 각 단계가 서버에 기록될 때까지 기다린 뒤 이전 버전을 실제로 롤백하고, 롤백 이력·활성 버전·저장된 원본 바이트와 장비 원본 미변경을 검증한다. 실패하거나 단계별 제한 시간(`--timeout`, 기본 120초)을 넘으면 오류를 출력하고 실패 코드로 종료한다. 파일 내용은 확장자별 실제 형식이 아닌 테스트용 텍스트·이진 바이트이며, 이 표본으로 모든 확장자나 실제 파일 형식 전체가 검증되는 것은 아니다. 다른 장비를 사용한다면 `--root`, `--equipment`, `--server`를 Agent 설정에 맞춘다.
