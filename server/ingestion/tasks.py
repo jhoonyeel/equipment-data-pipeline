@@ -66,11 +66,24 @@ def store_job(self, job_id):
                 job.state = Job.State.COMPLETE
                 job.save(update_fields=["state"])
                 return
+            if job.kind == "create_missing":
+                FileEvent.objects.get_or_create(job=job, defaults={"kind": "created"})
+                equipment_file.last_sequence = job.sequence
+                equipment_file.save(update_fields=["last_sequence"])
+                job.state = Job.State.COMPLETE
+                job.save(update_fields=["state"])
+                return
             if not source.is_file():
                 version = find_verified_version(job)
                 if version is not None:
                     event_kind = (
-                        "modified" if equipment_file.active_version_id else "created"
+                        job.event_kind
+                        if job.event_kind != "auto"
+                        else (
+                            "modified"
+                            if equipment_file.active_version_id
+                            else "created"
+                        )
                     )
                     FileEvent.objects.get_or_create(
                         job=job, defaults={"kind": event_kind}
@@ -168,7 +181,11 @@ def store_job(self, job_id):
                 version = FileVersion.objects.create(
                     job=job, stored_path=str(destination), sha256=job.sha256
                 )
-            event_kind = "modified" if equipment_file.active_version_id else "created"
+            event_kind = (
+                job.event_kind
+                if job.event_kind != "auto"
+                else ("modified" if equipment_file.active_version_id else "created")
+            )
             FileEvent.objects.get_or_create(job=job, defaults={"kind": event_kind})
             job.resolved_version = version
             job.state = Job.State.COMPLETE
