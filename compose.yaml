@@ -1,0 +1,79 @@
+services:
+  db:
+    image: postgres:16-alpine
+    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf
+    environment:
+      POSTGRES_DB: equipment
+      POSTGRES_USER: equipment
+      POSTGRES_PASSWORD: equipment
+      POSTGRES_INITDB_ARGS: "--auth-local=scram-sha-256 --auth-host=scram-sha-256"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./server/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U equipment -d equipment"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7-alpine
+    command: redis-server /etc/redis/redis.conf
+    environment:
+      REDISCLI_AUTH: local-redis-password
+    volumes:
+      - ./server/redis/redis.conf:/etc/redis/redis.conf:ro
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  data-init:
+    build: ./server
+    user: root
+    command: sh -c "chown -R 10001:10001 /data"
+    volumes:
+      - server_data:/data
+    restart: "no"
+  server:
+    build: ./server
+    command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8000"
+    environment: &app_environment
+      AGENT_API_KEY: ${AGENT_API_KEY:-local-agent-key}
+      POSTGRES_PASSWORD: equipment
+      CELERY_BROKER_URL: redis://:local-redis-password@redis:6379/0
+      TEMP_CLEANUP_INTERVAL_SECONDS: ${TEMP_CLEANUP_INTERVAL_SECONDS:-3600}
+      TEMP_CLEANUP_MIN_AGE_SECONDS: ${TEMP_CLEANUP_MIN_AGE_SECONDS:-3600}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - server_data:/data
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+  worker:
+    build: ./server
+    command: celery -A config worker --loglevel=INFO --concurrency=1
+    environment: *app_environment
+    volumes:
+      - server_data:/data
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+  scheduler:
+    build: ./server
+    command: celery -A config beat --loglevel=INFO --schedule=/tmp/celerybeat-schedule
+    environment: *app_environment
+    depends_on:
+      redis:
+        condition: service_healthy
+volumes:
+  postgres_data:
+  server_data:
