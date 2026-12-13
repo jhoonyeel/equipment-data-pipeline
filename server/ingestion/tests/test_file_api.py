@@ -216,6 +216,40 @@ class FileApiTests(TestCase):
         item.refresh_from_db()
         self.assertEqual(item.active_version_id, first.resolved_version_id)
 
+    def test_invalid_rollback_request_types_return_400_without_changes(self):
+        first = self.capture(1, b"A")
+        second = self.capture(2, b"B")
+        item = EquipmentFile.objects.get(equipment_id="eqA", relative_path="data.csv")
+        for invalid_id in (123, None, True, [], {}, "not-a-uuid"):
+            with self.subTest(request_id=invalid_id):
+                response = self.client.post(
+                    f"/api/files/{item.id}/rollbacks/",
+                    data=json.dumps(
+                        {
+                            "request_id": invalid_id,
+                            "version_id": first.resolved_version_id,
+                        }
+                    ),
+                    content_type="application/json",
+                    **self.operator,
+                )
+                self.assertEqual(response.status_code, 400)
+        for invalid_version in (True, 1.5, "1", None, [], {}):
+            with self.subTest(version_id=invalid_version):
+                response = self.client.post(
+                    f"/api/files/{item.id}/rollbacks/",
+                    data=json.dumps(
+                        {"request_id": str(uuid.uuid4()), "version_id": invalid_version}
+                    ),
+                    content_type="application/json",
+                    **self.operator,
+                )
+                self.assertEqual(response.status_code, 400)
+        item.refresh_from_db()
+        self.assertEqual(item.active_version_id, second.resolved_version_id)
+        self.assertEqual(RollbackEvent.objects.count(), 0)
+        self.assertEqual(FileVersion.objects.count(), 2)
+
 
 class RollbackConcurrencyTests(TransactionTestCase):
     @skipUnlessDBFeature("has_select_for_update")

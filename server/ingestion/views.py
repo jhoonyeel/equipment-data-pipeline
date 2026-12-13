@@ -135,8 +135,14 @@ def rollback(request, file_id):
         return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
     try:
         data = json.loads(request.body)
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("request_id"), str)
+            or type(data.get("version_id")) is not int
+        ):
+            raise ValueError("롤백 요청 ID 또는 버전 형식이 올바르지 않습니다.")
         request_id = UUID(data["request_id"])
-        version_id = int(data["version_id"])
+        version_id = data["version_id"]
         if version_id < 1:
             raise ValueError("버전 번호가 올바르지 않습니다.")
     except (KeyError, TypeError, ValueError):
