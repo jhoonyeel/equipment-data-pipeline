@@ -5,7 +5,7 @@ import logging
 import re
 import time
 import uuid
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 from uuid import UUID
 
@@ -13,21 +13,215 @@ from django.conf import settings
 from django.core.files.uploadhandler import FileUploadHandler, StopUpload
 from django.db import transaction
 from django.db.models import Max
-from django.http import JsonResponse
+from django.http import FileResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from kombu.exceptions import OperationalError
 
-from .models import AgentIncident, EquipmentFile, FileEvent, Job, SkippedSequence
+from .models import (
+    AgentIncident,
+    EquipmentFile,
+    FileEvent,
+    FileVersion,
+    Job,
+    RollbackEvent,
+    SkippedSequence,
+)
 from .recovery_files import has_server_copy
 from .tasks import store_job
 
 logger = logging.getLogger(__name__)
+MAX_DATABASE_ID = 9223372036854775807
+
+
+def parse_uuid(value):
+    """JSON 요청의 식별자는 UUID 문자열만 허용한다."""
+    if not isinstance(value, str):
+        raise TypeError("UUID는 문자열이어야 합니다.")
+    return UUID(value)
+
+
+def operator_authorized(request):
+    key = request.headers.get("X-Operator-Key", "")
+    return bool(settings.OPERATOR_API_KEY) and hmac.compare_digest(
+        key, settings.OPERATOR_API_KEY
+    )
+
+
+def _file_payload(item):
+    return {
+        "id": item.id,
+        "equipment": item.equipment_id,
+        "path": item.relative_path,
+        "active_version_id": item.active_version_id,
+        "last_sequence": item.last_sequence,
+    }
+
+
+def _versions(item):
+    return FileVersion.objects.filter(
+        job__equipment_id=item.equipment_id, job__relative_path=item.relative_path
+    ).order_by("created_at", "id")
+
+
+@require_http_methods(["GET"])
+def files(request):
+    if not operator_authorized(request):
+        return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
+    items = EquipmentFile.objects.all().order_by("equipment_id", "relative_path")
+    if request.GET.get("equipment"):
+        items = items.filter(equipment_id=request.GET["equipment"])
+    return JsonResponse({"files": [_file_payload(item) for item in items]})
+
+
+@require_http_methods(["GET"])
+def file_detail(request, file_id):
+    if not operator_authorized(request):
+        return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
+    item = EquipmentFile.objects.filter(pk=file_id).first()
+    if not item:
+        return JsonResponse({"error": "파일을 찾을 수 없습니다."}, status=404)
+    versions = [
+        {
+            "id": v.id,
+            "sha256": v.sha256,
+            "created_at": v.created_at.isoformat(),
+            "available": Path(v.stored_path).is_file(),
+        }
+        for v in _versions(item)
+    ]
+    events = [
+        {
+            "kind": event.kind,
+            "created_at": event.created_at.isoformat(),
+            "job_id": str(event.job_id),
+            "sequence": event.job.sequence,
+            "version_id": event.job.resolved_version_id,
+        }
+        for event in FileEvent.objects.filter(
+            job__equipment_id=item.equipment_id, job__relative_path=item.relative_path
+        ).select_related("job")
+    ]
+    events += [
+        {
+            "kind": "rollback",
+            "created_at": event.created_at.isoformat(),
+            "request_id": str(event.id),
+            "version_id": event.version_id,
+        }
+        for event in RollbackEvent.objects.filter(equipment_file=item)
+    ]
+    events.sort(key=lambda e: e["created_at"])
+    return JsonResponse(
+        {"file": _file_payload(item), "versions": versions, "events": events}
+    )
+
+
+@require_http_methods(["GET"])
+def version_content(request, file_id, version_id):
+    if not operator_authorized(request):
+        return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
+    item = EquipmentFile.objects.filter(pk=file_id).first()
+    version = _versions(item).filter(pk=version_id).first() if item else None
+    if not version:
+        return JsonResponse({"error": "버전을 찾을 수 없습니다."}, status=404)
+    try:
+        return FileResponse(
+            Path(version.stored_path).open("rb"),
+            as_attachment=True,
+            filename=PurePosixPath(item.relative_path).name,
+        )
+    except OSError:
+        return JsonResponse({"error": "보존된 파일을 읽을 수 없습니다."}, status=404)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def rollback(request, file_id):
+    if not operator_authorized(request):
+        return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
+    try:
+        data = json.loads(request.body)
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("request_id"), str)
+            or type(data.get("version_id")) is not int
+        ):
+            raise ValueError("롤백 요청 ID 또는 버전 형식이 올바르지 않습니다.")
+        request_id = parse_uuid(data["request_id"])
+        version_id = data["version_id"]
+        if not 1 <= version_id <= MAX_DATABASE_ID:
+            raise ValueError("버전 번호가 올바르지 않습니다.")
+    except (KeyError, TypeError, ValueError):
+        return JsonResponse({"error": "롤백 정보가 올바르지 않습니다."}, status=400)
+    with transaction.atomic():
+        item = EquipmentFile.objects.select_for_update().filter(pk=file_id).first()
+        if not item:
+            return JsonResponse({"error": "파일을 찾을 수 없습니다."}, status=404)
+        existing = RollbackEvent.objects.filter(pk=request_id).first()
+        if existing:
+            if (existing.equipment_file_id, existing.version_id) != (
+                item.id,
+                version_id,
+            ):
+                return JsonResponse(
+                    {"error": "같은 요청 ID의 롤백 정보가 다릅니다."}, status=409
+                )
+            return JsonResponse(
+                {
+                    "request_id": str(existing.id),
+                    "version_id": existing.version_id,
+                    "active_version_id": item.active_version_id,
+                }
+            )
+        version = _versions(item).filter(pk=version_id).first()
+        if not version:
+            return JsonResponse(
+                {"error": "해당 파일의 버전을 찾을 수 없습니다."}, status=404
+            )
+        try:
+            digest = hashlib.sha256()
+            with Path(version.stored_path).open("rb") as source:
+                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != version.sha256:
+                raise ValueError("파일 해시 불일치")
+        except (OSError, ValueError):
+            return JsonResponse(
+                {"error": "보존된 버전을 확인할 수 없습니다."}, status=409
+            )
+        event, created = RollbackEvent.objects.get_or_create(
+            id=request_id, defaults={"equipment_file": item, "version": version}
+        )
+        if not created:
+            if (event.equipment_file_id, event.version_id) != (item.id, version.id):
+                return JsonResponse(
+                    {"error": "같은 요청 ID의 롤백 정보가 다릅니다."}, status=409
+                )
+            return JsonResponse(
+                {
+                    "request_id": str(event.id),
+                    "version_id": event.version_id,
+                    "active_version_id": item.active_version_id,
+                }
+            )
+        item.active_version = version
+        item.save(update_fields=["active_version"])
+    return JsonResponse(
+        {
+            "request_id": str(event.id),
+            "version_id": version.id,
+            "active_version_id": version.id,
+        },
+        status=201,
+    )
 
 
 def agent_payload(request):
     data = json.loads(request.body)
+    if not isinstance(data, dict):
+        raise TypeError("JSON 객체가 필요합니다.")
     equipment = data["equipment"]
     relative = data["path"]
     path = PurePosixPath(relative)
@@ -50,9 +244,14 @@ def submit_deletion(request):
         return JsonResponse({"error": "Agent 인증에 실패했습니다."}, status=401)
     try:
         data = agent_payload(request)
-        job_id = UUID(data["id"])
-        sequence = int(data["sequence"])
-        if sequence < 1:
+        job_id = parse_uuid(data["id"])
+        sequence = data["sequence"]
+        kind = data.get("kind", "delete")
+        if (
+            type(sequence) is not int
+            or not 1 <= sequence <= MAX_DATABASE_ID
+            or kind not in ("delete", "create_missing")
+        ):
             raise ValueError("순서 번호가 올바르지 않습니다.")
     except (KeyError, TypeError, ValueError):
         return JsonResponse({"error": "작업 정보가 올바르지 않습니다."}, status=400)
@@ -67,7 +266,7 @@ def submit_deletion(request):
                 data["equipment"],
                 data["path"],
                 sequence,
-                "delete",
+                kind,
             ):
                 return JsonResponse(
                     {"error": "기존 작업 정보와 일치하지 않습니다."}, status=409
@@ -90,7 +289,7 @@ def submit_deletion(request):
                 relative_path=data["path"],
                 sequence=sequence,
                 sha256="",
-                kind="delete",
+                kind=kind,
                 state=Job.State.READY,
             )
     try:
@@ -109,10 +308,10 @@ def submit_incident(request):
         return JsonResponse({"error": "Agent 인증에 실패했습니다."}, status=401)
     try:
         data = agent_payload(request)
-        incident_id = UUID(data["id"])
+        incident_id = parse_uuid(data["id"])
         kind = data["kind"]
         detail = data["detail"]
-        job_id = UUID(data["job_id"]) if data.get("job_id") else None
+        job_id = parse_uuid(data["job_id"]) if data.get("job_id") is not None else None
         if (
             kind not in ("capture_failure", "snapshot_removed", "local_state_lost")
             or not isinstance(detail, str)
@@ -301,6 +500,7 @@ def submit(request):
         )
         sequence = int(request.headers["X-Sequence"])
         expected = request.headers["X-SHA256"].lower()
+        event_kind = request.headers.get("X-Event-Kind", "auto")
         path = PurePosixPath(relative)
         if (
             not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", equipment)
@@ -311,6 +511,7 @@ def submit(request):
             or "\x00" in relative
             or sequence < 1
             or not re.fullmatch(r"[0-9a-f]{64}", expected)
+            or event_kind not in ("auto", "created", "modified")
         ):
             raise ValueError("요청의 작업 정보가 올바르지 않습니다.")
     except (KeyError, ValueError):
@@ -331,6 +532,7 @@ def submit(request):
                 "relative_path": relative,
                 "sequence": sequence,
                 "sha256": expected,
+                "event_kind": event_kind,
                 "receive_attempt_id": receive_attempt_id,
                 "receive_progress_at": timezone.now(),
             },
@@ -352,8 +554,14 @@ def submit(request):
             and job.state == Job.State.FAILED
             and not (settings.DATA_ROOT / "incoming" / str(job.id)).exists()
             and sequence > file_state.last_sequence
-            and (job.equipment_id, job.relative_path, job.sequence, job.sha256)
-            == (equipment, relative, sequence, expected)
+            and (
+                job.equipment_id,
+                job.relative_path,
+                job.sequence,
+                job.sha256,
+                job.event_kind,
+            )
+            == (equipment, relative, sequence, expected, event_kind)
         )
         if retry_receiving:
             job.state = Job.State.RECEIVING
@@ -370,11 +578,18 @@ def submit(request):
             )
             created = True
     if not created:
-        if (job.equipment_id, job.relative_path, job.sequence, job.sha256) != (
+        if (
+            job.equipment_id,
+            job.relative_path,
+            job.sequence,
+            job.sha256,
+            job.event_kind,
+        ) != (
             equipment,
             relative,
             sequence,
             expected,
+            event_kind,
         ):
             return JsonResponse(
                 {"error": "같은 작업 ID의 기존 정보와 일치하지 않습니다."}, status=409

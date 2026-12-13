@@ -52,6 +52,106 @@ class ProcessingConstraintTests(TestCase):
 
 
 class VersionDeduplicationTests(TestCase):
+    def test_recreated_content_does_not_reuse_corrupted_version(self):
+        """삭제 후 동일 내용이 와도 실제 내용이 손상된 버전은 활성화하지 않는다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            incoming = Path(directory) / "incoming"
+            incoming.mkdir()
+            digest = hashlib.sha256(b"A").hexdigest()
+            original = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="a.csv",
+                sequence=1,
+                sha256=digest,
+                state=Job.State.READY,
+            )
+            (incoming / str(original.id)).write_bytes(b"A")
+            store_job.run(str(original.id))
+            original.refresh_from_db()
+            original_version = original.resolved_version
+            Path(original_version.stored_path).write_bytes(b"corrupted")
+            deleted = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="a.csv",
+                sequence=2,
+                sha256="",
+                kind="delete",
+                state=Job.State.READY,
+            )
+            store_job.run(str(deleted.id))
+            recreated = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="a.csv",
+                sequence=3,
+                sha256=digest,
+                event_kind="created",
+                state=Job.State.READY,
+            )
+            (incoming / str(recreated.id)).write_bytes(b"A")
+            store_job.run(str(recreated.id))
+            recreated.refresh_from_db()
+            item = EquipmentFile.objects.get(equipment_id="eqA", relative_path="a.csv")
+            self.assertEqual(recreated.state, Job.State.COMPLETE)
+            self.assertNotEqual(recreated.resolved_version_id, original_version.id)
+            self.assertEqual(item.active_version_id, recreated.resolved_version_id)
+            self.assertEqual(
+                Path(recreated.resolved_version.stored_path).read_bytes(), b"A"
+            )
+            self.assertEqual(
+                Path(original_version.stored_path).read_bytes(), b"corrupted"
+            )
+            self.assertEqual(FileEvent.objects.get(job=recreated).kind, "created")
+            self.assertEqual(FileVersion.objects.count(), 2)
+
+    def test_unreadable_existing_version_does_not_block_new_copy(self):
+        from unittest.mock import patch
+
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            incoming = Path(directory) / "incoming"
+            incoming.mkdir()
+            digest = hashlib.sha256(b"A").hexdigest()
+            old = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="a.csv",
+                sequence=1,
+                sha256=digest,
+                state=Job.State.READY,
+            )
+            (incoming / str(old.id)).write_bytes(b"A")
+            store_job.run(str(old.id))
+            old.refresh_from_db()
+            old_path = Path(old.resolved_version.stored_path)
+            new = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="a.csv",
+                sequence=2,
+                sha256=digest,
+                state=Job.State.READY,
+            )
+            (incoming / str(new.id)).write_bytes(b"A")
+            real_open = Path.open
+
+            def open_file(path, *args, **kwargs):
+                if path == old_path and args and args[0] == "rb":
+                    raise PermissionError("기존 버전 읽기 실패")
+                return real_open(path, *args, **kwargs)
+
+            with (
+                patch.object(Path, "open", autospec=True, side_effect=open_file),
+                self.assertLogs("ingestion.recovery_files", level="WARNING"),
+            ):
+                store_job.run(str(new.id))
+            new.refresh_from_db()
+            self.assertEqual(new.state, Job.State.COMPLETE)
+            self.assertNotEqual(new.resolved_version_id, old.resolved_version_id)
+            self.assertEqual(Path(new.resolved_version.stored_path).read_bytes(), b"A")
+
     def test_same_file_and_hash_reuse_version_but_record_each_job(self):
         """같은 파일과 내용은 버전을 공유하고 각 수집 이력은 남긴다."""
         with (

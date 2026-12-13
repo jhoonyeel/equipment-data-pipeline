@@ -64,4 +64,5 @@ CELERY_BEAT_SCHEDULE = {
     },
 }
 AGENT_API_KEY = os.environ.get("AGENT_API_KEY", "local-agent-key")
+OPERATOR_API_KEY = os.environ.get("OPERATOR_API_KEY", "local-operator-key")
 DATA_ROOT = Path(os.environ.get("DATA_ROOT", "/data"))
