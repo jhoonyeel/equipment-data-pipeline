@@ -25,7 +25,7 @@ PostgreSQL은 UTF-8로 한글과 영어를 저장합니다. Alpine 초기화 시
 
 ## Agent 실행과 설정
 
-Compose는 로컬 시연용으로 `eqA`에만 `local-agent-key`를 등록합니다. 장비별 키 설정은 [Agent 인증](guides/agent-authentication.md)을 참고합니다.
+Compose는 로컬 시연용으로 `eqA`~`eqD`의 키를 등록합니다. 장비별 키 설정은 [Agent 인증](guides/agent-authentication.md)을 참고합니다.
 
 ### 실시간 감시와 초기 수집
 

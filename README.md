@@ -26,11 +26,17 @@ npm run dev
 
 브라우저에서 `http://localhost:5173`에 접속합니다.
 
-파일 변경 시연 (각각 별도 터미널에서 실행):
+장비별 Agent 실행 (프로젝트 루트에서 실행):
 
 ```bash
-uv run --project agent python agent/agent.py --root T_drive/eqA --equipment eqA --watch
+uv run --project agent python agent/run_agents.py --root T_drive
 ```
+
+시작할 때 `T_drive/` 바로 아래 장비 폴더마다 Agent를 실행합니다. 실행 중 추가된 장비 폴더는 재시작해야 반영되며, 기존 장비 내부의 새 폴더와 파일은 계속 감시합니다. Ctrl+C로 전체 Agent를 종료합니다. 심볼릭 링크는 장비 폴더로 취급하지 않습니다. 기본 인증은 eqA~eqD용이며 다른 장비나 키는 [Agent 인증 안내](docs/guides/agent-authentication.md)를 참고하세요.
+
+일괄 실행은 장비별 상태를 `.agent-state/devices/<장비명>/`에 보관합니다. 기존 단일 Agent가 `.agent-state/`에 남긴 미전송 작업은 자동으로 옮기지 않으므로, 기존 명령으로 해당 작업을 먼저 복구하세요.
+
+파일 변경 시연 (별도 터미널에서 실행):
 
 ```bash
 python3 scripts/demo_file_changes.py  # 다양한 파일과 폴더 변경 시연
