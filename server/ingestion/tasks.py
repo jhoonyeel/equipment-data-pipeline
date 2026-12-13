@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import time
 import uuid
@@ -8,6 +9,7 @@ from uuid import UUID
 from celery import shared_task
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from .models import EquipmentFile, FileEvent, FileVersion, Job
@@ -114,7 +116,8 @@ def store_job(self, job_id):
                 version = FileVersion.objects.create(
                     job=job, stored_path=str(destination), sha256=job.sha256
                 )
-            FileEvent.objects.get_or_create(job=job, defaults={"kind": "created"})
+            event_kind = "modified" if equipment_file.active_version_id else "created"
+            FileEvent.objects.get_or_create(job=job, defaults={"kind": event_kind})
             job.resolved_version = version
             job.state = Job.State.COMPLETE
             job.error = ""
@@ -179,6 +182,52 @@ def store_job(self, job_id):
 @shared_task
 def recover_pending_jobs():
     """DB에 남은 준비·재시도 작업을 큐에 다시 등록한다."""
+    receive_cutoff = timezone.now() - timedelta(
+        seconds=settings.RECEIVE_TIMEOUT_SECONDS
+    )
+    stale_condition = Q(receive_progress_at__lt=receive_cutoff) | Q(
+        receive_progress_at__isnull=True, created_at__lt=receive_cutoff
+    )
+    stale_receives = Job.objects.filter(
+        stale_condition, state=Job.State.RECEIVING
+    ).values_list("id", flat=True)
+    for job_id in stale_receives.iterator():
+        with transaction.atomic():
+            job = (
+                Job.objects.select_for_update()
+                .filter(stale_condition, pk=job_id, state=Job.State.RECEIVING)
+                .first()
+            )
+            if job is None:
+                continue
+            received = settings.DATA_ROOT / "incoming" / str(job.id)
+            if received.is_file():
+                try:
+                    digest = hashlib.sha256()
+                    with received.open("rb") as payload:
+                        for chunk in iter(lambda: payload.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                    if digest.hexdigest() == job.sha256:
+                        job.state = Job.State.READY
+                        job.error = ""
+                    else:
+                        received.unlink()
+                        job.state = Job.State.FAILED
+                        job.error = (
+                            "수신 파일의 해시가 일치하지 않아 재전송이 필요합니다."
+                        )
+                except OSError:
+                    logger.warning(
+                        "수신 파일을 확인하지 못했습니다. 작업 ID: %s",
+                        job.id,
+                        exc_info=True,
+                    )
+                    continue
+            else:
+                job.state = Job.State.FAILED
+                job.error = "수신 진행이 중단되어 재전송이 필요합니다."
+            job.receive_attempt_id = None
+            job.save(update_fields=["state", "error", "receive_attempt_id"])
     cutoff = timezone.now() - timedelta(seconds=settings.JOB_STALE_SECONDS)
     Job.objects.filter(state=Job.State.PROCESSING, progress_at__lt=cutoff).update(
         state=Job.State.RETRYING,
@@ -191,6 +240,51 @@ def recover_pending_jobs():
         .iterator()
     ):
         store_job.delay(str(job_id))
+
+
+@shared_task
+def cleanup_abandoned_receive_files():
+    """현재 수신이 사용하지 않는 오래된 시도 파일을 정리한다."""
+    root = settings.DATA_ROOT / "incoming" / "receiving"
+    if not root.is_dir() or root.is_symlink():
+        return
+    cutoff = time.time() - settings.ATTEMPT_CLEANUP_MIN_AGE_SECONDS
+    for job_dir in root.iterdir():
+        try:
+            job_id = UUID(job_dir.name)
+            if (
+                str(job_id) != job_dir.name
+                or job_dir.is_symlink()
+                or not job_dir.is_dir()
+            ):
+                continue
+            for path in job_dir.iterdir():
+                try:
+                    attempt_id = UUID(path.name)
+                    if (
+                        str(attempt_id) != path.name
+                        or path.is_symlink()
+                        or not path.is_file()
+                    ):
+                        continue
+                    if path.stat().st_mtime > cutoff:
+                        continue
+                    with transaction.atomic():
+                        job = Job.objects.select_for_update().filter(pk=job_id).first()
+                        if job is None or (
+                            job.state == Job.State.RECEIVING
+                            and job.receive_attempt_id == attempt_id
+                        ):
+                            continue
+                        path.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    logger.warning(
+                        "수신 시도 파일 정리에 실패했습니다: %s", path, exc_info=True
+                    )
+        except (OSError, ValueError):
+            logger.warning(
+                "수신 시도 경로를 확인하지 못했습니다: %s", job_dir, exc_info=True
+            )
 
 
 @shared_task

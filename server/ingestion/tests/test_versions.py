@@ -76,6 +76,10 @@ class VersionDeduplicationTests(TestCase):
 
             self.assertEqual(FileVersion.objects.count(), 2)
             self.assertEqual(FileEvent.objects.count(), 3)
+            self.assertEqual(
+                list(FileEvent.objects.order_by("id").values_list("kind", flat=True)),
+                ["created", "modified", "modified"],
+            )
             self.assertEqual(jobs[0].resolved_version_id, jobs[2].resolved_version_id)
             file_state = EquipmentFile.objects.get(
                 equipment_id="eqA", relative_path="result.csv"

@@ -41,6 +41,8 @@ class Job(models.Model):
     )
     error = models.TextField(blank=True)
     attempt_id = models.UUIDField(null=True, blank=True)
+    receive_attempt_id = models.UUIDField(null=True, blank=True)
+    receive_progress_at = models.DateTimeField(null=True, blank=True)
     progress_bytes = models.PositiveBigIntegerField(default=0)
     progress_at = models.DateTimeField(null=True, blank=True)
     failure_count = models.PositiveIntegerField(default=0)

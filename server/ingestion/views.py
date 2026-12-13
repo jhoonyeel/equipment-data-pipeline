@@ -2,13 +2,17 @@ import hashlib
 import hmac
 import logging
 import re
+import time
+import uuid
 from pathlib import PurePosixPath
 from urllib.parse import unquote
 from uuid import UUID
 
 from django.conf import settings
+from django.core.files.uploadhandler import FileUploadHandler, StopUpload
 from django.db import transaction
 from django.http import JsonResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from kombu.exceptions import OperationalError
@@ -17,6 +21,34 @@ from .models import EquipmentFile, FileEvent, Job, SkippedSequence
 from .tasks import store_job
 
 logger = logging.getLogger(__name__)
+
+
+class ReceiveProgressHandler(FileUploadHandler):
+    """업로드 중 진행 시각을 기록하고 권한이 회수된 수신을 중단한다."""
+
+    def __init__(self, request, job_id, attempt_id):
+        super().__init__(request)
+        self.job_id = job_id
+        self.attempt_id = attempt_id
+        self.last_update = time.monotonic()
+
+    def receive_data_chunk(self, raw_data, start):
+        if (
+            time.monotonic() - self.last_update
+            >= settings.JOB_PROGRESS_INTERVAL_SECONDS
+        ):
+            updated = Job.objects.filter(
+                pk=self.job_id,
+                state=Job.State.RECEIVING,
+                receive_attempt_id=self.attempt_id,
+            ).update(receive_progress_at=timezone.now())
+            if not updated:
+                raise StopUpload(connection_reset=True)
+            self.last_update = time.monotonic()
+        return raw_data
+
+    def file_complete(self, file_size):
+        return None
 
 
 def authorized(request):
@@ -95,6 +127,7 @@ def submit(request):
             {"error": "요청의 작업 정보가 올바르지 않습니다."}, status=400
         )
 
+    receive_attempt_id = uuid.uuid4()
     with transaction.atomic():
         file_state, _ = EquipmentFile.objects.get_or_create(
             equipment_id=equipment, relative_path=relative
@@ -107,6 +140,8 @@ def submit(request):
                 "relative_path": relative,
                 "sequence": sequence,
                 "sha256": expected,
+                "receive_attempt_id": receive_attempt_id,
+                "receive_progress_at": timezone.now(),
             },
         )
         if created and (
@@ -132,7 +167,16 @@ def submit(request):
         if retry_receiving:
             job.state = Job.State.RECEIVING
             job.error = ""
-            job.save(update_fields=["state", "error"])
+            job.receive_attempt_id = receive_attempt_id
+            job.receive_progress_at = timezone.now()
+            job.save(
+                update_fields=[
+                    "state",
+                    "error",
+                    "receive_attempt_id",
+                    "receive_progress_at",
+                ]
+            )
             created = True
     if not created:
         if (job.equipment_id, job.relative_path, job.sequence, job.sha256) != (
@@ -146,22 +190,56 @@ def submit(request):
             )
         return job_response(job, 200 if job.state == Job.State.COMPLETE else 202)
 
-    temporary = settings.DATA_ROOT / "incoming" / str(job.id)
+    incoming = settings.DATA_ROOT / "incoming"
+    temporary = incoming / "receiving" / str(job.id) / str(receive_attempt_id)
+    destination = incoming / str(job.id)
     temporary.parent.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
     try:
+        request.upload_handlers.insert(
+            0, ReceiveProgressHandler(request, job.id, receive_attempt_id)
+        )
         uploaded = request.FILES["file"]
+        last_update = time.monotonic()
         with temporary.open("wb") as target:
             for chunk in uploaded.chunks():
                 digest.update(chunk)
                 target.write(chunk)
+                if (
+                    time.monotonic() - last_update
+                    >= settings.JOB_PROGRESS_INTERVAL_SECONDS
+                ):
+                    updated = Job.objects.filter(
+                        pk=job.pk,
+                        state=Job.State.RECEIVING,
+                        receive_attempt_id=receive_attempt_id,
+                    ).update(receive_progress_at=timezone.now())
+                    if not updated:
+                        raise ValueError("수신 시도의 권한이 만료됐습니다.")
+                    last_update = time.monotonic()
         if digest.hexdigest() != expected:
             raise ValueError("수신한 파일의 해시가 예상 값과 일치하지 않습니다.")
     except (KeyError, OSError, ValueError) as exc:
         temporary.unlink(missing_ok=True)
-        Job.objects.filter(pk=job.pk).update(state=Job.State.FAILED, error=str(exc))
+        updated = Job.objects.filter(
+            pk=job.pk, state=Job.State.RECEIVING, receive_attempt_id=receive_attempt_id
+        ).update(state=Job.State.FAILED, error=str(exc), receive_attempt_id=None)
+        if not updated:
+            job.refresh_from_db()
+            return job_response(job, 202)
         return JsonResponse({"error": "파일 수신에 실패했습니다."}, status=400)
-    Job.objects.filter(pk=job.pk).update(state=Job.State.READY)
+    with transaction.atomic():
+        job = Job.objects.select_for_update().get(pk=job.pk)
+        if (
+            job.state != Job.State.RECEIVING
+            or job.receive_attempt_id != receive_attempt_id
+        ):
+            temporary.unlink(missing_ok=True)
+            return job_response(job, 202)
+        temporary.replace(destination)
+        job.state = Job.State.READY
+        job.receive_attempt_id = None
+        job.save(update_fields=["state", "receive_attempt_id"])
     try:
         store_job.delay(str(job.id))
     except OperationalError:
