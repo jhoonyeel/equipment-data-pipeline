@@ -1,0 +1,216 @@
+import hashlib
+import os
+import time
+import uuid
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from django.conf import settings
+from django.test import TestCase, override_settings
+
+from .models import FileEvent, FileVersion, Job
+from .tasks import cleanup_completed_incoming_files, store_job
+
+
+class StoreJobCleanupTests(TestCase):
+    def test_cleanup_failure_does_not_reverse_completed_job(self):
+        """저장 완료 후 임시 파일 삭제 실패는 수집 결과를 바꾸지 않는다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            content = b"equipment data"
+            job = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="result.csv",
+                sequence=1,
+                sha256=hashlib.sha256(content).hexdigest(),
+                state=Job.State.READY,
+            )
+            incoming = Path(directory) / "incoming" / str(job.id)
+            incoming.parent.mkdir()
+            incoming.write_bytes(content)
+
+            original_unlink = Path.unlink
+
+            def fail_incoming_cleanup(path, *args, **kwargs):
+                if path == incoming:
+                    raise PermissionError("임시 파일 삭제 실패")
+                return original_unlink(path, *args, **kwargs)
+
+            with (
+                patch.object(
+                    Path, "unlink", autospec=True, side_effect=fail_incoming_cleanup
+                ),
+                self.assertLogs("ingestion.tasks", level="WARNING") as logs,
+            ):
+                store_job.run(str(job.id))
+
+            job.refresh_from_db()
+            self.assertEqual(job.state, Job.State.COMPLETE)
+            self.assertEqual(FileVersion.objects.filter(job=job).count(), 1)
+            self.assertEqual(
+                FileEvent.objects.filter(job=job, kind="created").count(), 1
+            )
+            self.assertEqual(Path(job.version.stored_path).read_bytes(), content)
+            self.assertTrue(incoming.exists())
+            self.assertIn(str(job.id), logs.output[0])
+
+
+class PeriodicCleanupTests(TestCase):
+    def test_only_old_completed_incoming_files_are_removed(self):
+        """완료된 작업의 오래된 임시 파일만 지우고 재시도 대상은 보존한다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(
+                DATA_ROOT=Path(directory), TEMP_CLEANUP_MIN_AGE_SECONDS=3600
+            ),
+        ):
+            incoming = Path(directory) / "incoming"
+            incoming.mkdir()
+            versions = Path(directory) / "versions"
+            versions.mkdir()
+            jobs = {}
+            for state in (
+                Job.State.COMPLETE,
+                Job.State.RECEIVING,
+                Job.State.READY,
+                Job.State.PROCESSING,
+                Job.State.FAILED,
+            ):
+                job = Job.objects.create(
+                    equipment_id="eqA",
+                    relative_path=f"{state}.csv",
+                    sequence=1,
+                    sha256=hashlib.sha256(b"data").hexdigest(),
+                    state=state,
+                )
+                jobs[state] = job
+                path = incoming / str(job.id)
+                path.write_bytes(b"data")
+                old = time.time() - 7200
+                os.utime(path, (old, old))
+
+            recent = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="recent.csv",
+                sequence=1,
+                sha256=hashlib.sha256(b"data").hexdigest(),
+                state=Job.State.COMPLETE,
+            )
+            (incoming / str(recent.id)).write_bytes(b"data")
+            final = versions / str(jobs[Job.State.COMPLETE].id)
+            final.write_bytes("보존해야 할 최종 내용".encode())
+            unknown = incoming / "기록되지-않은-파일"
+            unknown.write_bytes(b"unknown")
+            orphan = incoming / str(uuid.uuid4())
+            orphan.write_bytes(b"unknown job")
+            old = time.time() - 7200
+            os.utime(orphan, (old, old))
+
+            cleanup_completed_incoming_files.run()
+            cleanup_completed_incoming_files.run()
+
+            self.assertFalse((incoming / str(jobs[Job.State.COMPLETE].id)).exists())
+            for state in (
+                Job.State.RECEIVING,
+                Job.State.READY,
+                Job.State.PROCESSING,
+                Job.State.FAILED,
+            ):
+                self.assertTrue((incoming / str(jobs[state].id)).exists())
+            self.assertTrue((incoming / str(recent.id)).exists())
+            self.assertTrue(unknown.exists())
+            self.assertTrue(orphan.exists())
+            self.assertEqual(final.read_bytes(), "보존해야 할 최종 내용".encode())
+
+            completed = jobs[Job.State.COMPLETE]
+            completed.refresh_from_db()
+            self.assertEqual(completed.state, Job.State.COMPLETE)
+
+            response = self.client.post(
+                "/api/jobs/",
+                HTTP_HOST="localhost",
+                HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                HTTP_X_JOB_ID=str(completed.id),
+                HTTP_X_EQUIPMENT_ID=completed.equipment_id,
+                HTTP_X_RELATIVE_PATH=completed.relative_path,
+                HTTP_X_SEQUENCE=str(completed.sequence),
+                HTTP_X_SHA256=completed.sha256,
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["state"], Job.State.COMPLETE)
+
+    def test_cleanup_failure_does_not_block_other_files_and_can_retry(self):
+        """한 파일의 정리 실패가 다른 파일을 막지 않고 다음 정리에서 재시도한다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(
+                DATA_ROOT=Path(directory), TEMP_CLEANUP_MIN_AGE_SECONDS=0
+            ),
+        ):
+            incoming = Path(directory) / "incoming"
+            incoming.mkdir()
+            jobs = [
+                Job.objects.create(
+                    equipment_id="eqA",
+                    relative_path=f"{number}.csv",
+                    sequence=1,
+                    sha256=hashlib.sha256(b"data").hexdigest(),
+                    state=Job.State.COMPLETE,
+                )
+                for number in range(2)
+            ]
+            paths = [incoming / str(job.id) for job in jobs]
+            for path in paths:
+                path.write_bytes(b"data")
+
+            original_unlink = Path.unlink
+
+            def fail_one(path, *args, **kwargs):
+                if path == paths[0]:
+                    raise PermissionError("임시 파일 삭제 실패")
+                return original_unlink(path, *args, **kwargs)
+
+            with (
+                patch.object(Path, "unlink", autospec=True, side_effect=fail_one),
+                self.assertLogs("ingestion.tasks", level="WARNING"),
+            ):
+                cleanup_completed_incoming_files.run()
+
+            self.assertTrue(paths[0].exists())
+            self.assertFalse(paths[1].exists())
+            cleanup_completed_incoming_files.run()
+            self.assertFalse(paths[0].exists())
+
+    def test_storage_failure_remains_failed(self):
+        """최종 파일 저장 실패는 완료로 표시하지 않는다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            job = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="result.csv",
+                sequence=1,
+                sha256=hashlib.sha256(b"data").hexdigest(),
+                state=Job.State.READY,
+            )
+            incoming = Path(directory) / "incoming" / str(job.id)
+            incoming.parent.mkdir()
+            incoming.write_bytes(b"data")
+
+            with (
+                patch(
+                    "ingestion.tasks.shutil.copyfile", side_effect=OSError("저장 실패")
+                ),
+                self.assertRaises(OSError),
+            ):
+                store_job.run(str(job.id))
+
+            job.refresh_from_db()
+            self.assertEqual(job.state, Job.State.FAILED)
+            self.assertFalse(FileVersion.objects.filter(job=job).exists())
+            self.assertFalse(FileEvent.objects.filter(job=job).exists())
+            self.assertTrue(incoming.exists())
