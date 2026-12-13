@@ -68,6 +68,8 @@ def prepare_collection_job(root, relative, equipment, state_dir):
             with copy.open("rb") as reader:
                 for chunk in iter(lambda: reader.read(1024 * 1024), b""):
                     digest.update(chunk)
+            # 같은 파일의 동시 수집이 같은 순서 번호를 할당하지 않도록 한다.
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT value FROM sequences WHERE equipment=? AND path=?",
                 (equipment, relative),
@@ -113,18 +115,72 @@ def send(job_id, state_dir, server, key, interval):
         )
     response.raise_for_status()
     while True:
-        response = requests.get(
-            f"{server}/api/jobs/{job_id}/", headers={"X-Agent-Key": key}, timeout=10
-        )
-        response.raise_for_status()
+        try:
+            response = requests.get(
+                f"{server}/api/jobs/{job_id}/", headers={"X-Agent-Key": key}, timeout=10
+            )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            # 서버나 DB가 잠시 중단돼도 완료 여부를 알 수 없으므로 사본을 유지한다.
+            if (
+                isinstance(exc, requests.HTTPError)
+                and exc.response is not None
+                and exc.response.status_code < 500
+            ):
+                raise
+            print("서버 상태를 확인하지 못해 다시 시도합니다.", flush=True)
+            time.sleep(interval)
+            continue
         result = response.json()
         print(json.dumps(result, ensure_ascii=False), flush=True)
+        missing_sequence = result.get("missing_sequence")
+        if missing_sequence is not None:
+            with sqlite3.connect(state_dir / "state.sqlite3") as db:
+                previous = db.execute(
+                    "SELECT id FROM jobs WHERE equipment=? AND path=? AND sequence=?",
+                    (equipment, relative, missing_sequence),
+                ).fetchone()
+            if previous and (state_dir / previous[0]).is_file():
+                try:
+                    send(previous[0], state_dir, server, key, interval)
+                except requests.RequestException:
+                    print("이전 작업 전송에 실패해 다시 확인합니다.", flush=True)
+            else:
+                try:
+                    response = requests.post(
+                        f"{server}/api/jobs/{job_id}/skip-missing/",
+                        headers={"X-Agent-Key": key},
+                        data={"sequence": missing_sequence},
+                        timeout=10,
+                    )
+                    response.raise_for_status()
+                except requests.RequestException:
+                    print("이전 작업 상태를 확인하지 못해 다시 시도합니다.", flush=True)
         if result["state"] == "complete":
             (state_dir / job_id).unlink(missing_ok=True)
             with sqlite3.connect(state_dir / "state.sqlite3") as db:
                 db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
             return
+        if result["state"] == "skipped":
+            print(
+                "서버가 이 작업을 건너뛰었습니다. 로컬 사본은 보관됩니다.", flush=True
+            )
+            return
         if result["state"] == "failed":
+            if result.get("retransmit") and (state_dir / job_id).is_file():
+                try:
+                    with (state_dir / job_id).open("rb") as payload:
+                        response = requests.post(
+                            f"{server}/api/jobs/",
+                            headers=headers,
+                            files={"file": ("snapshot", payload)},
+                            timeout=30,
+                        )
+                    response.raise_for_status()
+                except requests.RequestException:
+                    print("재전송에 실패해 다시 시도합니다.", flush=True)
+                time.sleep(interval)
+                continue
             raise RuntimeError("서버 처리에 실패했습니다. 로컬 사본은 보관됩니다.")
         time.sleep(interval)
 

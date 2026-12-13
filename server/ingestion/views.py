@@ -1,17 +1,22 @@
 import hashlib
 import hmac
+import logging
 import re
 from pathlib import PurePosixPath
 from urllib.parse import unquote
 from uuid import UUID
 
 from django.conf import settings
+from django.db import transaction
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
+from kombu.exceptions import OperationalError
 
-from .models import Job
+from .models import EquipmentFile, FileEvent, Job, SkippedSequence
 from .tasks import store_job
+
+logger = logging.getLogger(__name__)
 
 
 def authorized(request):
@@ -22,8 +27,41 @@ def authorized(request):
 
 
 def job_response(job, code=200):
+    missing_sequence = None
+    retransmit = False
+    if job.state in (Job.State.READY, Job.State.RETRYING):
+        file_state = EquipmentFile.objects.filter(
+            equipment_id=job.equipment_id, relative_path=job.relative_path
+        ).first()
+        next_sequence = (file_state.last_sequence if file_state else 0) + 1
+        if next_sequence < job.sequence:
+            previous = Job.objects.filter(
+                equipment_id=job.equipment_id,
+                relative_path=job.relative_path,
+                sequence=next_sequence,
+            ).first()
+            if previous is None or previous.state == Job.State.FAILED:
+                missing_sequence = next_sequence
+    if job.state == Job.State.FAILED:
+        file_state = EquipmentFile.objects.filter(
+            equipment_id=job.equipment_id, relative_path=job.relative_path
+        ).first()
+        retransmit = (
+            job.sequence > (file_state.last_sequence if file_state else 0)
+            and not (settings.DATA_ROOT / "incoming" / str(job.id)).exists()
+        )
     return JsonResponse(
-        {"id": str(job.id), "state": job.state, "error": job.error}, status=code
+        {
+            "id": str(job.id),
+            "state": job.state,
+            "error": job.error,
+            "version_id": job.resolved_version_id,
+            "missing_sequence": missing_sequence,
+            "retransmit": retransmit,
+            "progress_bytes": job.progress_bytes,
+            "progress_at": job.progress_at.isoformat() if job.progress_at else None,
+        },
+        status=code,
     )
 
 
@@ -57,15 +95,45 @@ def submit(request):
             {"error": "요청의 작업 정보가 올바르지 않습니다."}, status=400
         )
 
-    job, created = Job.objects.get_or_create(
-        id=job_id,
-        defaults={
-            "equipment_id": equipment,
-            "relative_path": relative,
-            "sequence": sequence,
-            "sha256": expected,
-        },
-    )
+    with transaction.atomic():
+        file_state, _ = EquipmentFile.objects.get_or_create(
+            equipment_id=equipment, relative_path=relative
+        )
+        file_state = EquipmentFile.objects.select_for_update().get(pk=file_state.pk)
+        job, created = Job.objects.get_or_create(
+            id=job_id,
+            defaults={
+                "equipment_id": equipment,
+                "relative_path": relative,
+                "sequence": sequence,
+                "sha256": expected,
+            },
+        )
+        if created and (
+            sequence <= file_state.last_sequence
+            or Job.objects.filter(
+                equipment_id=equipment, relative_path=relative, sequence=sequence
+            )
+            .exclude(pk=job_id)
+            .exists()
+        ):
+            job.delete()
+            return JsonResponse(
+                {"error": "이미 사용된 파일 순서 번호입니다."}, status=409
+            )
+        retry_receiving = (
+            not created
+            and job.state == Job.State.FAILED
+            and not (settings.DATA_ROOT / "incoming" / str(job.id)).exists()
+            and sequence > file_state.last_sequence
+            and (job.equipment_id, job.relative_path, job.sequence, job.sha256)
+            == (equipment, relative, sequence, expected)
+        )
+        if retry_receiving:
+            job.state = Job.State.RECEIVING
+            job.error = ""
+            job.save(update_fields=["state", "error"])
+            created = True
     if not created:
         if (job.equipment_id, job.relative_path, job.sequence, job.sha256) != (
             equipment,
@@ -94,7 +162,13 @@ def submit(request):
         Job.objects.filter(pk=job.pk).update(state=Job.State.FAILED, error=str(exc))
         return JsonResponse({"error": "파일 수신에 실패했습니다."}, status=400)
     Job.objects.filter(pk=job.pk).update(state=Job.State.READY)
-    store_job.delay(str(job.id))
+    try:
+        store_job.delay(str(job.id))
+    except OperationalError:
+        # DB의 준비 상태를 남겨 두면 Broker 복구 후 스케줄러가 재등록한다.
+        logger.warning(
+            "작업을 큐에 등록하지 못했습니다. 작업 ID: %s", job.id, exc_info=True
+        )
     job.refresh_from_db()
     return job_response(job, 202)
 
@@ -107,3 +181,51 @@ def status(request, job_id):
         return job_response(Job.objects.get(pk=job_id))
     except Job.DoesNotExist:
         return JsonResponse({"error": "해당 작업을 찾을 수 없습니다."}, status=404)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def skip_missing(request, job_id):
+    """Agent에 이전 사본이 없을 때 서버가 안전하게 건너뛸 수 있는지 확인한다."""
+    if not authorized(request):
+        return JsonResponse({"error": "Agent 인증에 실패했습니다."}, status=401)
+    try:
+        sequence = int(request.POST["sequence"])
+        successor = Job.objects.get(pk=job_id)
+    except (KeyError, ValueError, Job.DoesNotExist):
+        return JsonResponse(
+            {"error": "작업 또는 순서 번호가 올바르지 않습니다."}, status=400
+        )
+    with transaction.atomic():
+        file_state = EquipmentFile.objects.select_for_update().get(
+            equipment_id=successor.equipment_id, relative_path=successor.relative_path
+        )
+        if sequence <= file_state.last_sequence:
+            return JsonResponse({"state": "resolved"})
+        if sequence != file_state.last_sequence + 1 or successor.sequence <= sequence:
+            return JsonResponse(
+                {"error": "다음 순서의 후속 작업이 아닙니다."}, status=409
+            )
+        previous = Job.objects.filter(
+            equipment_id=successor.equipment_id,
+            relative_path=successor.relative_path,
+            sequence=sequence,
+        ).first()
+        if previous is not None and (
+            previous.state != Job.State.FAILED
+            or (settings.DATA_ROOT / "incoming" / str(previous.id)).is_file()
+        ):
+            return JsonResponse({"state": "waiting"}, status=202)
+        SkippedSequence.objects.get_or_create(
+            equipment_file=file_state,
+            sequence=sequence,
+            defaults={"reason": "서버와 Agent에 재전송 가능한 사본이 없습니다."},
+        )
+        if previous is not None:
+            Job.objects.filter(pk=previous.pk, state=Job.State.FAILED).update(
+                state=Job.State.SKIPPED
+            )
+            FileEvent.objects.get_or_create(job=previous, defaults={"kind": "skipped"})
+        file_state.last_sequence = sequence
+        file_state.save(update_fields=["last_sequence"])
+    return JsonResponse({"state": "skipped"})
