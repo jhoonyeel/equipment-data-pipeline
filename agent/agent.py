@@ -113,10 +113,22 @@ def send(job_id, state_dir, server, key, interval):
         )
     response.raise_for_status()
     while True:
-        response = requests.get(
-            f"{server}/api/jobs/{job_id}/", headers={"X-Agent-Key": key}, timeout=10
-        )
-        response.raise_for_status()
+        try:
+            response = requests.get(
+                f"{server}/api/jobs/{job_id}/", headers={"X-Agent-Key": key}, timeout=10
+            )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            # 서버나 DB가 잠시 중단돼도 완료 여부를 알 수 없으므로 사본을 유지한다.
+            if (
+                isinstance(exc, requests.HTTPError)
+                and exc.response is not None
+                and exc.response.status_code < 500
+            ):
+                raise
+            print("서버 상태를 확인하지 못해 다시 시도합니다.", flush=True)
+            time.sleep(interval)
+            continue
         result = response.json()
         print(json.dumps(result, ensure_ascii=False), flush=True)
         if result["state"] == "complete":
