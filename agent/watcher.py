@@ -1,0 +1,328 @@
+"""장비 폴더를 감시하고 파일 확보와 전송을 별도로 수행한다."""
+
+import hashlib
+import logging
+import os
+import queue
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+from watchdog.events import FileSystemEventHandler
+from watchdog.observers import Observer
+
+logger = logging.getLogger(__name__)
+
+
+def _fingerprint(path):
+    info = path.stat()
+    return info.st_size, info.st_mtime_ns, info.st_ino
+
+
+def _already_observed(root, relative, equipment, state_dir):
+    database = state_dir / "state.sqlite3"
+    if not database.is_file():
+        return False, None
+    with sqlite3.connect(database) as db:
+        has_observed = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='observed'"
+        ).fetchone()
+        if not has_observed:
+            return False, None
+        columns = {row[1] for row in db.execute("PRAGMA table_info(observed)")}
+        if not {"source_size", "source_mtime_ns", "source_ino"} <= columns:
+            return False, None
+        previous = db.execute(
+            "SELECT sha256, job_id, source_size, source_mtime_ns, source_ino FROM observed WHERE equipment=? AND path=?",
+            (equipment, relative),
+        ).fetchone()
+        if not previous:
+            return False, None
+        has_losses = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='snapshot_losses'"
+        ).fetchone()
+        if (
+            has_losses
+            and db.execute(
+                "SELECT 1 FROM snapshot_losses WHERE id=?", (previous[1],)
+            ).fetchone()
+        ):
+            return False, None
+        pending = db.execute("SELECT 1 FROM jobs WHERE id=?", (previous[1],)).fetchone()
+    source = root / relative
+    before = _fingerprint(source)
+    if before != tuple(previous[2:]):
+        return False, None
+    digest = hashlib.sha256()
+    with source.open("rb") as reader:
+        for chunk in iter(lambda: reader.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if _fingerprint(source) != before:
+        raise RuntimeError("중복 확인 중 원본이 변경됐습니다.")
+    return digest.hexdigest() == previous[0], previous[1] if pending else None
+
+
+class _Events(FileSystemEventHandler):
+    def __init__(self, watcher):
+        self.watcher = watcher
+
+    def on_created(self, event):
+        self.watcher.discover(event.src_path, event.is_directory)
+
+    def on_modified(self, event):
+        if not event.is_directory:
+            self.watcher.discover(event.src_path, False)
+
+    def on_moved(self, event):
+        self.watcher.discover(event.dest_path, event.is_directory)
+
+
+class CollectionWatcher:
+    """감지는 계속하면서 경로별 사본 확보와 파일 전송을 분리한다."""
+
+    def __init__(
+        self, root, equipment, state_dir, server, key, interval, prepare, send, pending
+    ):
+        self.root = root.resolve()
+        self.equipment = equipment
+        self.state_dir = state_dir.resolve()
+        self.server = server
+        self.key = key
+        self.interval = interval
+        self.prepare = prepare
+        self.send = send
+        self.pending = pending
+        self.capture_queue = queue.Queue()
+        self.send_queue = queue.Queue()
+        self.lock = threading.Lock()
+        self.queued = set()
+        self.processing = set()
+        self.dirty = set()
+        self.stopping = threading.Event()
+        self.observer = Observer()
+        self.threads = []
+        self.initial_pending = set()
+        self.initial_jobs = {}
+        self.initial_failures = set()
+        self.initial_scan_done = False
+        self.initial_finished = False
+        self.initial_started = time.monotonic()
+        self.initial_timeout = int(
+            os.environ.get("INITIAL_COLLECTION_TIMEOUT_SECONDS", "300")
+        )
+
+    def discover(self, name, is_directory=False, initial=False):
+        path = Path(name)
+        if is_directory:
+            if path.is_symlink() or not path.is_dir():
+                return
+            for child in path.rglob("*"):
+                if child.is_file():
+                    self.discover(child, initial=initial)
+            return
+        try:
+            resolved = path.resolve(strict=False)
+            if not resolved.is_relative_to(self.root) or resolved.is_relative_to(
+                self.state_dir
+            ):
+                return
+            relative = resolved.relative_to(self.root).as_posix()
+        except (OSError, ValueError):
+            return
+        with self.lock:
+            if initial and not self.initial_finished:
+                self.initial_pending.add(relative)
+            if relative in self.processing:
+                self.dirty.add(relative)
+            elif relative not in self.queued:
+                self.queued.add(relative)
+                self.capture_queue.put(relative)
+
+    def _record_failure(self, relative, error):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.state_dir / "state.sqlite3") as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS capture_failures (equipment TEXT, path TEXT, error TEXT, recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+            )
+            db.execute(
+                "INSERT INTO capture_failures (equipment, path, error) VALUES (?, ?, ?)",
+                (self.equipment, relative, str(error)),
+            )
+        logger.warning("파일 확보 실패: %s (%s)", relative, error)
+
+    def _capture(self, relative):
+        for attempt in range(3):
+            try:
+                unchanged, pending_job = _already_observed(
+                    self.root, relative, self.equipment, self.state_dir
+                )
+                if unchanged:
+                    return pending_job, False, True
+                job_id = self.prepare(
+                    self.root, relative, self.equipment, self.state_dir
+                )
+                return job_id, True, True
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                if isinstance(exc, FileNotFoundError) or attempt == 2:
+                    self._record_failure(relative, exc)
+                    return None, False, False
+                if self.stopping.wait(0.2):
+                    return None, False, False
+
+    def _finish_initial(self, relative, failed):
+        if relative in self.initial_pending:
+            self.initial_pending.remove(relative)
+            if failed:
+                self.initial_failures.add(relative)
+
+    def _initial_monitor(self):
+        while not self.stopping.wait(0.2):
+            with self.lock:
+                if not self.initial_scan_done or self.initial_finished:
+                    continue
+                timed_out = (
+                    time.monotonic() - self.initial_started >= self.initial_timeout
+                )
+                if self.initial_pending and not timed_out:
+                    continue
+                self.initial_failures.update(self.initial_pending)
+                self.initial_pending.clear()
+                self.initial_finished = True
+                failed = len(self.initial_failures)
+            with sqlite3.connect(self.state_dir / "state.sqlite3") as db:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS initial_collection (equipment TEXT PRIMARY KEY, status TEXT, failures INTEGER)"
+                )
+                db.execute(
+                    "INSERT INTO initial_collection VALUES (?, 'finished', ?) ON CONFLICT(equipment) DO UPDATE SET status=excluded.status, failures=excluded.failures",
+                    (self.equipment, failed),
+                )
+            print(f"초기 수집 종료 — {failed}개 실패", flush=True)
+            return
+
+    def _capture_worker(self):
+        while not self.stopping.is_set():
+            try:
+                relative = self.capture_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            with self.lock:
+                self.queued.discard(relative)
+                self.processing.add(relative)
+            try:
+                job_id, created, succeeded = self._capture(relative)
+                with self.lock:
+                    if relative in self.initial_pending:
+                        pending = created
+                        if job_id and not created:
+                            with sqlite3.connect(
+                                self.state_dir / "state.sqlite3"
+                            ) as db:
+                                pending = bool(
+                                    db.execute(
+                                        "SELECT 1 FROM jobs WHERE id=?", (job_id,)
+                                    ).fetchone()
+                                )
+                        if job_id and pending:
+                            self.initial_jobs.setdefault(job_id, set()).add(relative)
+                        else:
+                            self._finish_initial(relative, not succeeded)
+                    if created:
+                        self.send_queue.put(job_id)
+            except Exception:
+                logger.exception("파일 수집 처리 중 오류: %s", relative)
+                with self.lock:
+                    self._finish_initial(relative, True)
+            finally:
+                with self.lock:
+                    self.processing.discard(relative)
+                    if relative in self.dirty:
+                        self.dirty.discard(relative)
+                        if relative not in self.queued:
+                            self.queued.add(relative)
+                            self.capture_queue.put(relative)
+                self.capture_queue.task_done()
+
+    def _send_worker(self):
+        while not self.stopping.is_set():
+            try:
+                job_id = self.send_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                self.send(job_id, self.state_dir, self.server, self.key, self.interval)
+                with sqlite3.connect(self.state_dir / "state.sqlite3") as db:
+                    failed = bool(
+                        db.execute(
+                            "SELECT 1 FROM jobs WHERE id=?", (job_id,)
+                        ).fetchone()
+                    )
+            except Exception:
+                logger.exception("작업 전송 실패: %s", job_id)
+                failed = True
+            finally:
+                with self.lock:
+                    for relative in self.initial_jobs.pop(job_id, set()):
+                        self._finish_initial(relative, failed)
+                self.send_queue.task_done()
+
+    def start(self):
+        if not self.root.is_dir():
+            raise ValueError("감시할 장비 디렉토리가 존재하지 않습니다.")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.state_dir / "state.sqlite3") as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS initial_collection (equipment TEXT PRIMARY KEY, status TEXT, failures INTEGER)"
+            )
+            db.execute(
+                "INSERT INTO initial_collection VALUES (?, 'collecting', 0) ON CONFLICT(equipment) DO UPDATE SET status=excluded.status, failures=excluded.failures",
+                (self.equipment,),
+            )
+        self.observer.schedule(_Events(self), str(self.root), recursive=True)
+        self.observer.start()
+        try:
+            for target, count in (
+                (self._capture_worker, 2),
+                (self._send_worker, 4),
+                (self._initial_monitor, 1),
+            ):
+                for _ in range(count):
+                    thread = threading.Thread(target=target, daemon=True)
+                    thread.start()
+                    self.threads.append(thread)
+            for job_id in self.pending(self.state_dir, self.equipment):
+                if (self.state_dir / job_id).is_file():
+                    self.send_queue.put(job_id)
+                else:
+                    logger.warning("남은 사본이 없습니다: %s", job_id)
+            self.discover(self.root, True, initial=True)
+            with self.lock:
+                self.initial_scan_done = True
+        except Exception:
+            self.stop()
+            raise
+
+    def stop(self):
+        self.stopping.set()
+        self.observer.stop()
+        self.observer.join()
+        for thread in self.threads:
+            thread.join(timeout=1)
+
+
+def watch_directory(
+    root, equipment, state_dir, server, key, interval, prepare, send, pending
+):
+    watcher = CollectionWatcher(
+        root, equipment, state_dir, server, key, interval, prepare, send, pending
+    )
+    watcher.start()
+    print(f"감시 시작: {root} ({equipment})", flush=True)
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("감시 종료", flush=True)
+    finally:
+        watcher.stop()
