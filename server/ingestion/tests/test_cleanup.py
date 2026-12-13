@@ -137,7 +137,7 @@ class PeriodicCleanupTests(TestCase):
                 self.assertTrue((incoming / str(jobs[state].id)).exists())
             self.assertTrue((incoming / str(recent.id)).exists())
             self.assertTrue(unknown.exists())
-            self.assertTrue(orphan.exists())
+            self.assertFalse(orphan.exists())
             self.assertEqual(final.read_bytes(), "보존해야 할 최종 내용".encode())
 
             completed = jobs[Job.State.COMPLETE]
@@ -311,8 +311,9 @@ class AbandonedAttemptCleanupTests(TestCase):
             cleanup_abandoned_attempt_files.run()
 
             self.assertFalse(abandoned.exists())
-            for path in (active, retained, recent, unknown_file):
+            for path in (active, retained, recent):
                 self.assertTrue(path.exists())
+            self.assertFalse(unknown_file.exists())
 
     def test_cleanup_failure_does_not_block_other_attempts(self):
         """한 파일의 삭제 실패는 다른 파일의 정리를 막지 않는다."""

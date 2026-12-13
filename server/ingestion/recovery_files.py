@@ -9,6 +9,26 @@ from django.conf import settings
 from .models import FileVersion
 
 
+def find_verified_version(job):
+    """같은 장비·경로의 버전 중 실제 내용 해시가 일치하는 사본을 찾는다."""
+    versions = FileVersion.objects.filter(
+        job__equipment_id=job.equipment_id,
+        job__relative_path=job.relative_path,
+        sha256=job.sha256,
+    ).order_by("id")
+    for version in versions:
+        try:
+            digest = hashlib.sha256()
+            with Path(version.stored_path).open("rb") as reader:
+                for chunk in iter(lambda: reader.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() == job.sha256:
+                return version
+        except FileNotFoundError:
+            continue
+    return None
+
+
 def _is_regular_file(path):
     try:
         return stat.S_ISREG(path.stat().st_mode)
@@ -18,34 +38,11 @@ def _is_regular_file(path):
 
 def has_server_copy(job_id, job=None):
     incoming = settings.DATA_ROOT / "incoming" / str(job_id)
-    attempts = settings.DATA_ROOT / "versions" / "attempts" / str(job_id)
     try:
         if _is_regular_file(incoming):
             return True
-        try:
-            entries = list(attempts.iterdir())
-        except FileNotFoundError:
-            entries = []
-        if entries:
-            for path in entries:
-                if not _is_regular_file(path):
-                    continue
-                if job is None:
-                    return True
-                digest = hashlib.sha256()
-                with path.open("rb") as reader:
-                    for chunk in iter(lambda: reader.read(1024 * 1024), b""):
-                        digest.update(chunk)
-                if digest.hexdigest() == job.sha256:
-                    return True
         if job:
-            for path in FileVersion.objects.filter(
-                job__equipment_id=job.equipment_id,
-                job__relative_path=job.relative_path,
-                sha256=job.sha256,
-            ).values_list("stored_path", flat=True):
-                if _is_regular_file(Path(path)):
-                    return True
+            return find_verified_version(job) is not None
     except OSError:
         # 확인 자체가 실패하면 손실을 확정하지 않는다.
         return True

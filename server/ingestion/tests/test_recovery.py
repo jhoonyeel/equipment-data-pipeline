@@ -160,7 +160,7 @@ class ConcurrentVersionDeduplicationTests(TransactionTestCase):
 
 class OrderedRecoveryTests(TestCase):
     def test_receive_cleanup_preserves_active_and_unknown_jobs(self):
-        """진행 중인 수신과 DB에 없는 작업은 보호하고 이전 시도만 정리한다."""
+        """진행 중인 수신은 보호하고 오래된 이전·기록 없는 시도를 정리한다."""
         with (
             TemporaryDirectory() as directory,
             override_settings(
@@ -190,7 +190,7 @@ class OrderedRecoveryTests(TestCase):
             cleanup_abandoned_receive_files.run()
             self.assertTrue(active.exists())
             self.assertFalse(old.exists())
-            self.assertTrue(unknown.exists())
+            self.assertFalse(unknown.exists())
 
     def test_stale_receiving_with_published_file_recovers_after_db_failure(self):
         """파일 이동 후 DB 기록이 실패해도 해시가 맞으면 다시 큐에 넣는다."""

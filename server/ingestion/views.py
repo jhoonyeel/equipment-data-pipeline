@@ -12,6 +12,7 @@ from uuid import UUID
 from django.conf import settings
 from django.core.files.uploadhandler import FileUploadHandler, StopUpload
 from django.db import transaction
+from django.db.models import Max
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -113,7 +114,7 @@ def submit_incident(request):
         detail = data["detail"]
         job_id = UUID(data["job_id"]) if data.get("job_id") else None
         if (
-            kind not in ("capture_failure", "snapshot_removed")
+            kind not in ("capture_failure", "snapshot_removed", "local_state_lost")
             or not isinstance(detail, str)
             or len(detail) > 4000
         ):
@@ -167,7 +168,44 @@ def submit_incident(request):
                 "Agent와 서버에 복구 가능한 사본이 없어 수집 내용이 손실됐습니다."
             )
             job.save(update_fields=["state", "error"])
+        if created and kind == "local_state_lost":
+            failed_jobs = Job.objects.select_for_update().filter(
+                equipment_id=data["equipment"],
+                state=Job.State.FAILED,
+                created_at__lte=incident.created_at,
+            )
+            for old_job in failed_jobs:
+                if not has_server_copy(old_job.id, old_job):
+                    old_job.state = Job.State.LOST
+                    old_job.error = (
+                        "Agent 로컬 기록과 서버 사본이 없어 수집 내용이 손실됐습니다."
+                    )
+                    old_job.save(update_fields=["state", "error"])
     return JsonResponse({"id": str(incident.id)}, status=201 if created else 200)
+
+
+@require_http_methods(["GET"])
+def equipment_recovery(request, equipment):
+    """Agent 기록이 없을 때 서버의 파일별 마지막 할당 순서를 제공한다."""
+    if not authorized(request):
+        return JsonResponse({"error": "Agent 인증에 실패했습니다."}, status=401)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", equipment):
+        return JsonResponse({"error": "장비 정보가 올바르지 않습니다."}, status=400)
+    states = {
+        row["relative_path"]: row["last_sequence"]
+        for row in EquipmentFile.objects.filter(equipment_id=equipment).values(
+            "relative_path", "last_sequence"
+        )
+    }
+    for row in (
+        Job.objects.filter(equipment_id=equipment)
+        .values("relative_path")
+        .annotate(max_sequence=Max("sequence"))
+    ):
+        states[row["relative_path"]] = max(
+            states.get(row["relative_path"], 0), row["max_sequence"]
+        )
+    return JsonResponse({"equipment": equipment, "files": states})
 
 
 class ReceiveProgressHandler(FileUploadHandler):
@@ -208,6 +246,7 @@ def authorized(request):
 def job_response(job, code=200):
     missing_sequence = None
     retransmit = False
+    server_recovery = False
     if job.state in (Job.State.READY, Job.State.RETRYING):
         file_state = EquipmentFile.objects.filter(
             equipment_id=job.equipment_id, relative_path=job.relative_path
@@ -225,10 +264,14 @@ def job_response(job, code=200):
         file_state = EquipmentFile.objects.filter(
             equipment_id=job.equipment_id, relative_path=job.relative_path
         ).first()
-        retransmit = (
+        server_recovery = (
             job.sequence > (file_state.last_sequence if file_state else 0)
-            and not (settings.DATA_ROOT / "incoming" / str(job.id)).exists()
+            and not (settings.DATA_ROOT / "incoming" / str(job.id)).is_file()
+            and has_server_copy(job.id, job)
         )
+        retransmit = job.sequence > (
+            file_state.last_sequence if file_state else 0
+        ) and not has_server_copy(job.id, job)
     return JsonResponse(
         {
             "id": str(job.id),
@@ -237,6 +280,7 @@ def job_response(job, code=200):
             "version_id": job.resolved_version_id,
             "missing_sequence": missing_sequence,
             "retransmit": retransmit,
+            "server_recovery": server_recovery,
             "progress_bytes": job.progress_bytes,
             "progress_at": job.progress_at.isoformat() if job.progress_at else None,
         },
@@ -438,7 +482,7 @@ def skip_missing(request, job_id):
         ).first()
         if previous is not None and (
             previous.state not in (Job.State.FAILED, Job.State.LOST)
-            or (settings.DATA_ROOT / "incoming" / str(previous.id)).is_file()
+            or has_server_copy(previous.id, previous)
         ):
             return JsonResponse({"state": "waiting"}, status=202)
         SkippedSequence.objects.get_or_create(

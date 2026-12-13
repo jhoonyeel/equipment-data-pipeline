@@ -9,7 +9,7 @@ from django.conf import settings
 from django.test import TestCase, override_settings
 
 from ..models import AgentIncident, EquipmentFile, FileEvent, FileVersion, Job
-from ..tasks import store_job
+from ..tasks import recover_pending_jobs, store_job
 
 
 class DeletionAndIncidentTests(TestCase):
@@ -126,7 +126,7 @@ class DeletionAndIncidentTests(TestCase):
             self.assertEqual(job.state, Job.State.FAILED)
             self.assertFalse(AgentIncident.objects.get(pk=incident_id).confirmed_loss)
 
-    def test_complete_server_attempt_prevents_confirming_loss(self):
+    def test_referenced_server_version_prevents_confirming_loss(self):
         with (
             TemporaryDirectory() as directory,
             override_settings(DATA_ROOT=Path(directory)),
@@ -147,6 +147,9 @@ class DeletionAndIncidentTests(TestCase):
             )
             attempt.parent.mkdir(parents=True)
             attempt.write_bytes(b"copy")
+            FileVersion.objects.create(
+                job=job, stored_path=str(attempt), sha256=job.sha256
+            )
             incident_id = str(uuid.uuid4())
             body = {
                 "id": incident_id,
@@ -158,3 +161,72 @@ class DeletionAndIncidentTests(TestCase):
             }
             self.assertEqual(self.post_json("/api/incidents/", body).status_code, 201)
             self.assertFalse(AgentIncident.objects.get(pk=incident_id).confirmed_loss)
+
+    def test_recovery_exposes_maximum_allocated_sequence_including_pending(self):
+        EquipmentFile.objects.create(
+            equipment_id="eqA", relative_path="x.csv", last_sequence=2
+        )
+        Job.objects.create(
+            equipment_id="eqA",
+            relative_path="x.csv",
+            sequence=5,
+            sha256="a" * 64,
+            state=Job.State.RECEIVING,
+        )
+        response = self.client.get(
+            "/api/equipment/eqA/recovery/",
+            HTTP_HOST="localhost",
+            HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["files"], {"x.csv": 5})
+
+    def test_local_state_loss_marks_unrecoverable_failed_job_as_lost(self):
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            job = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="x.csv",
+                sequence=1,
+                sha256="a" * 64,
+                state=Job.State.FAILED,
+            )
+            body = {
+                "id": str(uuid.uuid4()),
+                "equipment": "eqA",
+                "path": ".",
+                "kind": "local_state_lost",
+                "detail": "lost state",
+                "job_id": None,
+            }
+            self.assertEqual(self.post_json("/api/incidents/", body).status_code, 201)
+            job.refresh_from_db()
+            self.assertEqual(job.state, Job.State.LOST)
+
+    def test_stale_receive_after_agent_state_loss_is_recorded_as_lost(self):
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory), RECEIVE_TIMEOUT_SECONDS=-1),
+        ):
+            job = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="x.csv",
+                sequence=1,
+                sha256="a" * 64,
+                state=Job.State.RECEIVING,
+            )
+            body = {
+                "id": str(uuid.uuid4()),
+                "equipment": "eqA",
+                "path": ".",
+                "kind": "local_state_lost",
+                "detail": "lost state",
+                "job_id": None,
+            }
+            self.assertEqual(self.post_json("/api/incidents/", body).status_code, 201)
+            with patch.object(store_job, "delay"):
+                recover_pending_jobs.run()
+            job.refresh_from_db()
+            self.assertEqual(job.state, Job.State.LOST)
