@@ -288,7 +288,14 @@ class RollbackConcurrencyTests(TransactionTestCase):
                 remove_future.result(timeout=20)
                 self.assertEqual(restore_future.result(timeout=20), 201)
             item.refresh_from_db()
-            self.assertIn(item.active_version_id, (None, old.resolved_version_id))
+            delete_event = FileEvent.objects.get(job=deletion, kind="deleted")
+            rollback_event = RollbackEvent.objects.get()
+            expected = (
+                None
+                if delete_event.created_at > rollback_event.created_at
+                else old.resolved_version_id
+            )
+            self.assertEqual(item.active_version_id, expected)
             self.assertEqual(item.last_sequence, 2)
             self.assertEqual(
                 FileEvent.objects.filter(job=deletion, kind="deleted").count(), 1
@@ -421,10 +428,14 @@ class RollbackConcurrencyTests(TransactionTestCase):
             item.refresh_from_db()
             new.refresh_from_db()
             self.assertEqual(new.state, Job.State.COMPLETE)
-            self.assertIn(
-                item.active_version_id,
-                (old.resolved_version_id, new.resolved_version_id),
+            capture_event = FileEvent.objects.get(job=new)
+            rollback_event = RollbackEvent.objects.get()
+            expected = (
+                new.resolved_version_id
+                if capture_event.created_at > rollback_event.created_at
+                else old.resolved_version_id
             )
+            self.assertEqual(item.active_version_id, expected)
             self.assertEqual(item.last_sequence, 2)
             self.assertEqual(RollbackEvent.objects.count(), 1)
             self.assertEqual(FileVersion.objects.count(), 2)
