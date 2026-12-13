@@ -2,7 +2,7 @@
 
 ## 목적과 범위
 
-이 문서는 합의한 시스템 동작과 주요 흐름을 요약한다. 구성 요소의 연결과 책임은 [시스템 구성과 흐름](architecture.md)을 참고한다. 구현이나 검증이 완료되었다는 뜻은 아니다. 요구사항은 [요구사항 문서](requirements.md), 선택의 근거와 미결정 사항은 [설계 결정 기록](design-decisions.md), 사용자 관점의 흐름과 검증 절차는 [시나리오](scenarios.md)와 [검증 시나리오](verification-scenarios.md)를 참고한다. 원본 [과제 명세](references/ASSIGNMENT.md)를 우선한다.
+이 문서는 합의한 시스템 동작과 주요 흐름을 요약한다. 구성 요소의 연결과 책임은 [README의 시스템 구성](../../README.md#시스템-구성)을 참고한다. 구현이나 검증이 완료되었다는 뜻은 아니다. 요구사항은 [요구사항 문서](requirements.md), 선택의 근거와 미결정 사항은 [설계 결정 기록](design-decisions.md), 사용자 관점의 흐름과 검증 절차는 [시나리오](scenarios.md)와 [검증 시나리오](verification-scenarios.md)를 참고한다. 원본 [과제 명세](../references/ASSIGNMENT.md)를 우선한다.
 
 서버 저장 장치 자체의 물리적 장애나 저장 완료 후 파일 유실을 자동 복구하는 기능은 이번 과제 범위에서 제외한다. 이는 수집 중 전송·저장 실패의 재시도 및 정합성 처리와 구분한다.
 

@@ -2,7 +2,7 @@
 
 ## 목적과 읽는 방법
 
-이 문서는 시스템이 제공해야 할 기능과 합의한 정책을 정리한다. 구현·검증 완료를 의미하지 않는다. 원본 [과제 명세](references/ASSIGNMENT.md)를 우선하며, [도메인 맥락](domain-context.md), [시나리오](scenarios.md), [설계 결정](design-decisions.md)을 참고한다. 검증 절차는 [검증 시나리오](verification-scenarios.md)를 따른다.
+이 문서는 시스템이 제공해야 할 기능과 합의한 정책을 정리한다. 구현·검증 완료를 의미하지 않는다. 원본 [과제 명세](../references/ASSIGNMENT.md)를 우선하며, [과제 요구사항 해석](../assignment-interpretation.md), [시나리오](scenarios.md), [설계 결정](design-decisions.md)을 참고한다. 검증 절차는 [검증 시나리오](verification-scenarios.md)를 따른다.
 
 - **[필수]** 원본 명세에 직접 명시된 기능 또는 기술 제약.
 - **[합의]** 명세의 구체화 또는 사용자와 합의한 추가 정책. 원본 명세의 필수 문구 자체와 구분한다.
