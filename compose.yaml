@@ -40,6 +40,9 @@ services:
     environment: &app_environment
       AGENT_CREDENTIALS: ${AGENT_CREDENTIALS:-}
       AGENT_DEMO_KEY: ${AGENT_DEMO_KEY:-local-agent-key}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-local-dashboard-password}
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-local-development-only}
+      DASHBOARD_COOKIE_SECURE: ${DASHBOARD_COOKIE_SECURE:-false}
       OPERATOR_API_KEY: ${OPERATOR_API_KEY:-local-operator-key}
       POSTGRES_PASSWORD: equipment
       CELERY_BROKER_URL: redis://:local-redis-password@redis:6379/0

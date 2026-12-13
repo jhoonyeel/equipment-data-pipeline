@@ -3,6 +3,7 @@ import hmac
 import json
 import logging
 import re
+import secrets
 import time
 import uuid
 from pathlib import Path, PurePosixPath
@@ -42,11 +43,50 @@ def parse_uuid(value):
     return UUID(value)
 
 
+def operator_session(request):
+    csrf = request.session.get("dashboard_csrf")
+    return {"csrf": csrf} if csrf else None
+
+
 def operator_authorized(request):
     key = request.headers.get("X-Operator-Key", "")
-    return bool(settings.OPERATOR_API_KEY) and hmac.compare_digest(
-        key, settings.OPERATOR_API_KEY
-    )
+    if key and settings.OPERATOR_API_KEY and hmac.compare_digest(key, settings.OPERATOR_API_KEY):
+        return True
+    session = operator_session(request)
+    if not session:
+        return False
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        token = request.headers.get("X-CSRF-Token", "")
+        return bool(token and hmac.compare_digest(token, session["csrf"]))
+    return True
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST", "DELETE"])
+def dashboard_session(request):
+    if request.method == "GET":
+        session = operator_session(request)
+        if not session:
+            return JsonResponse({"error": "로그인이 필요합니다."}, status=401)
+        return JsonResponse({"username": "operator", "csrf": session["csrf"]})
+    if request.method == "DELETE":
+        if not operator_authorized(request):
+            return JsonResponse({"error": "인증에 실패했습니다."}, status=401)
+        request.session.flush()
+        return JsonResponse({"ok": True})
+    try:
+        data = json.loads(request.body)
+        username, password = data["username"], data["password"]
+        if not isinstance(username, str) or not isinstance(password, str):
+            raise ValueError()
+    except (ValueError, KeyError, TypeError):
+        return JsonResponse({"error": "로그인 정보를 확인하세요."}, status=400)
+    if username != "operator" or not settings.DASHBOARD_PASSWORD or not hmac.compare_digest(password.encode(), settings.DASHBOARD_PASSWORD.encode()):
+        return JsonResponse({"error": "로그인 정보를 확인하세요."}, status=401)
+    csrf = secrets.token_urlsafe(32)
+    request.session.cycle_key()
+    request.session["dashboard_csrf"] = csrf
+    return JsonResponse({"username": username, "csrf": csrf})
 
 
 def _file_payload(item):

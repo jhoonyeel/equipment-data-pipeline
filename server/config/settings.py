@@ -5,8 +5,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "local-development-only")
 DEBUG = False
 ALLOWED_HOSTS = ["localhost", "127.0.0.1", "server"]
-INSTALLED_APPS = ["django.contrib.contenttypes", "ingestion"]
-MIDDLEWARE = []
+INSTALLED_APPS = ["django.contrib.contenttypes", "django.contrib.sessions", "ingestion"]
+MIDDLEWARE = ["django.contrib.sessions.middleware.SessionMiddleware"]
 ROOT_URLCONF = "config.urls"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 USE_TZ = True
@@ -78,3 +78,9 @@ if (not isinstance(AGENT_CREDENTIALS, dict)
     raise ValueError("AGENT_CREDENTIALS에는 장비별로 서로 다른 키가 필요합니다.")
 OPERATOR_API_KEY = os.environ.get("OPERATOR_API_KEY", "local-operator-key")
 DATA_ROOT = Path(os.environ.get("DATA_ROOT", "/data"))
+
+DASHBOARD_PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "local-dashboard-password")
+SESSION_COOKIE_SECURE = os.environ.get("DASHBOARD_COOKIE_SECURE", "false").lower() == "true"
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = "Strict"
+SESSION_COOKIE_AGE = 28800
