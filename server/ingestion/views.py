@@ -12,7 +12,7 @@ from uuid import UUID
 from django.conf import settings
 from django.core.files.uploadhandler import FileUploadHandler, StopUpload
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import Count, Max, OuterRef, Subquery
 from django.http import FileResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -21,6 +21,7 @@ from kombu.exceptions import OperationalError
 
 from .models import (
     AgentIncident,
+    AgentStatus,
     EquipmentFile,
     FileEvent,
     FileVersion,
@@ -42,11 +43,49 @@ def parse_uuid(value):
     return UUID(value)
 
 
-def operator_authorized(request):
-    key = request.headers.get("X-Operator-Key", "")
-    return bool(settings.OPERATOR_API_KEY) and hmac.compare_digest(
-        key, settings.OPERATOR_API_KEY
-    )
+@csrf_exempt
+@require_http_methods(["POST"])
+def agent_heartbeat(request):
+    if not authorized(request):
+        return JsonResponse({"error": "Agent 인증에 실패했습니다."}, status=401)
+    try:
+        data = json.loads(request.body)
+        activity = data["activity"]
+        failures = data.get("initial_failures", 0)
+        local_counts = [data.get(name) for name in ("local_pending", "local_retrying", "local_failures")]
+        if (activity not in ("collecting", "watching", "recovering", "error")
+            or type(failures) is not int or not 0 <= failures <= 2147483647
+            or any(value is not None and (type(value) is not int or not 0 <= value <= 2147483647) for value in local_counts)):
+            raise ValueError()
+    except (ValueError, TypeError, KeyError):
+        return JsonResponse({"error": "상태 정보가 올바르지 않습니다."}, status=400)
+    AgentStatus.objects.update_or_create(equipment_id=request.headers["X-Equipment-Id"], defaults={"last_seen": timezone.now(), "activity": activity, "initial_failures": failures, "local_pending": local_counts[0], "local_retrying": local_counts[1], "local_failures": local_counts[2]})
+    return JsonResponse({"ok": True})
+
+
+@require_http_methods(["GET"])
+def dashboard_equipment(request):
+    from datetime import timedelta
+    equipments = set(settings.AGENT_CREDENTIALS) | set(EquipmentFile.objects.values_list("equipment_id", flat=True)) | set(AgentStatus.objects.values_list("equipment_id", flat=True))
+    result = []
+    for equipment in sorted(equipments):
+        status = AgentStatus.objects.filter(pk=equipment).first()
+        jobs = Job.objects.filter(equipment_id=equipment)
+        last = FileEvent.objects.filter(job__equipment_id=equipment, job__state=Job.State.COMPLETE, job__kind="content").aggregate(value=Max("created_at"))["value"]
+        result.append({"equipment": equipment, "online": bool(status and status.last_seen >= timezone.now() - timedelta(seconds=45)), "last_seen": status.last_seen.isoformat() if status else None, "activity": status.activity if status else None, "initial_failures": status.initial_failures if status else 0, "local_pending": status.local_pending if status else None, "local_retrying": status.local_retrying if status else None, "local_failures": status.local_failures if status else None, "pending": jobs.filter(state__in=[Job.State.RECEIVING, Job.State.READY, Job.State.PROCESSING]).count(), "retrying": jobs.filter(state=Job.State.RETRYING).count(), "failed": jobs.filter(state__in=[Job.State.FAILED, Job.State.LOST, Job.State.SKIPPED]).count(), "last_completed": last.isoformat() if last else None})
+    return JsonResponse({"equipment": result})
+
+
+def _files_with_source_state():
+    # 활성 버전은 서버 롤백의 대상이며 장비 원본의 삭제 여부와는 별개다.
+    last_event = FileEvent.objects.filter(
+        job__equipment_id=OuterRef("equipment_id"),
+        job__relative_path=OuterRef("relative_path"),
+        job__state=Job.State.COMPLETE,
+        job__sequence__lte=OuterRef("last_sequence"),
+        kind__in=("created", "modified", "deleted"),
+    ).order_by("-job__sequence", "-created_at").values("kind")[:1]
+    return EquipmentFile.objects.annotate(source_event=Subquery(last_event), rollback_count=Count("rollbackevent"))
 
 
 def _file_payload(item):
@@ -56,6 +95,12 @@ def _file_payload(item):
         "path": item.relative_path,
         "active_version_id": item.active_version_id,
         "last_sequence": item.last_sequence,
+        "state_token": f"{item.last_sequence}:{item.rollback_count}",
+        "source_state": (
+            "deleted" if item.source_event == "deleted"
+            else "present" if item.source_event in ("created", "modified")
+            else "unknown"
+        ),
     }
 
 
@@ -67,9 +112,7 @@ def _versions(item):
 
 @require_http_methods(["GET"])
 def files(request):
-    if not operator_authorized(request):
-        return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
-    items = EquipmentFile.objects.all().order_by("equipment_id", "relative_path")
+    items = _files_with_source_state().order_by("equipment_id", "relative_path")
     if request.GET.get("equipment"):
         items = items.filter(equipment_id=request.GET["equipment"])
     return JsonResponse({"files": [_file_payload(item) for item in items]})
@@ -77,9 +120,7 @@ def files(request):
 
 @require_http_methods(["GET"])
 def file_detail(request, file_id):
-    if not operator_authorized(request):
-        return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
-    item = EquipmentFile.objects.filter(pk=file_id).first()
+    item = _files_with_source_state().filter(pk=file_id).first()
     if not item:
         return JsonResponse({"error": "파일을 찾을 수 없습니다."}, status=404)
     versions = [
@@ -120,8 +161,6 @@ def file_detail(request, file_id):
 
 @require_http_methods(["GET"])
 def version_content(request, file_id, version_id):
-    if not operator_authorized(request):
-        return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
     item = EquipmentFile.objects.filter(pk=file_id).first()
     version = _versions(item).filter(pk=version_id).first() if item else None
     if not version:
@@ -139,8 +178,15 @@ def version_content(request, file_id, version_id):
 @csrf_exempt
 @require_http_methods(["POST"])
 def rollback(request, file_id):
-    if not operator_authorized(request):
-        return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
+    # 브라우저의 다른 출처에서 보내는 단순 요청은 롤백을 실행하지 않는다.
+    if request.content_type != "application/json":
+        return JsonResponse({"error": "JSON 요청이 필요합니다."}, status=415)
+    origin = request.headers.get("Origin")
+    if origin is not None and origin != f"{request.scheme}://{request.get_host()}" and origin not in settings.DASHBOARD_TRUSTED_ORIGINS:
+        return JsonResponse({"error": "허용되지 않은 요청 출처입니다."}, status=403)
+    fetch_site = request.headers.get("Sec-Fetch-Site")
+    if fetch_site and fetch_site not in ("same-origin", "none"):
+        return JsonResponse({"error": "허용되지 않은 요청 출처입니다."}, status=403)
     try:
         data = json.loads(request.body)
         if (
@@ -153,12 +199,20 @@ def rollback(request, file_id):
         version_id = data["version_id"]
         if not 1 <= version_id <= MAX_DATABASE_ID:
             raise ValueError("버전 번호가 올바르지 않습니다.")
+        expected = data.get("expected_active_version_id")
+        if expected is not None and (type(expected) is not int or not 1 <= expected <= MAX_DATABASE_ID):
+            raise ValueError("활성 버전 번호가 올바르지 않습니다.")
+        token = data.get("expected_state_token")
+        if token is not None and (not isinstance(token, str) or not re.fullmatch(r"[0-9]+:[0-9]+", token) or len(token) > 42):
+            raise ValueError("파일 상태 표식이 올바르지 않습니다.")
+        if type(data.get("confirm_only", False)) is not bool:
+            raise ValueError("요청 확인 방식이 올바르지 않습니다.")
     except (KeyError, TypeError, ValueError):
         return JsonResponse({"error": "롤백 정보가 올바르지 않습니다."}, status=400)
     with transaction.atomic():
         item = EquipmentFile.objects.select_for_update().filter(pk=file_id).first()
         if not item:
-            return JsonResponse({"error": "파일을 찾을 수 없습니다."}, status=404)
+            return JsonResponse({"error": "파일을 찾을 수 없습니다.", "code": "rollback_rejected"}, status=404)
         existing = RollbackEvent.objects.filter(pk=request_id).first()
         if existing:
             if (existing.equipment_file_id, existing.version_id) != (
@@ -166,7 +220,7 @@ def rollback(request, file_id):
                 version_id,
             ):
                 return JsonResponse(
-                    {"error": "같은 요청 ID의 롤백 정보가 다릅니다."}, status=409
+                    {"error": "같은 요청 ID의 롤백 정보가 다릅니다.", "code": "rollback_rejected"}, status=409
                 )
             return JsonResponse(
                 {
@@ -175,10 +229,15 @@ def rollback(request, file_id):
                     "active_version_id": item.active_version_id,
                 }
             )
+        if data.get("confirm_only", False):
+            return JsonResponse({"error": "이전에 처리된 롤백을 찾지 못했습니다.", "code": "rollback_rejected"}, status=409)
+        current_token = f"{item.last_sequence}:{RollbackEvent.objects.filter(equipment_file=item).count()}"
+        if ("expected_active_version_id" in data and item.active_version_id != expected) or (token is not None and token != current_token):
+            return JsonResponse({"error": "활성 버전이 변경되었습니다.", "code": "active_version_changed"}, status=409)
         version = _versions(item).filter(pk=version_id).first()
         if not version:
             return JsonResponse(
-                {"error": "해당 파일의 버전을 찾을 수 없습니다."}, status=404
+                {"error": "해당 파일의 버전을 찾을 수 없습니다.", "code": "rollback_rejected"}, status=404
             )
         try:
             digest = hashlib.sha256()
@@ -189,7 +248,7 @@ def rollback(request, file_id):
                 raise ValueError("파일 해시 불일치")
         except (OSError, ValueError):
             return JsonResponse(
-                {"error": "보존된 버전을 확인할 수 없습니다."}, status=409
+                {"error": "보존된 버전을 확인할 수 없습니다.", "code": "rollback_rejected"}, status=409
             )
         event, created = RollbackEvent.objects.get_or_create(
             id=request_id, defaults={"equipment_file": item, "version": version}
@@ -197,7 +256,7 @@ def rollback(request, file_id):
         if not created:
             if (event.equipment_file_id, event.version_id) != (item.id, version.id):
                 return JsonResponse(
-                    {"error": "같은 요청 ID의 롤백 정보가 다릅니다."}, status=409
+                    {"error": "같은 요청 ID의 롤백 정보가 다릅니다.", "code": "rollback_rejected"}, status=409
                 )
             return JsonResponse(
                 {

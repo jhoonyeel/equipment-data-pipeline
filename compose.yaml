@@ -40,7 +40,8 @@ services:
     environment: &app_environment
       AGENT_CREDENTIALS: ${AGENT_CREDENTIALS:-}
       AGENT_DEMO_KEY: ${AGENT_DEMO_KEY:-local-agent-key}
-      OPERATOR_API_KEY: ${OPERATOR_API_KEY:-local-operator-key}
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-local-development-only}
+      DASHBOARD_TRUSTED_ORIGINS: ${DASHBOARD_TRUSTED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
       POSTGRES_PASSWORD: equipment
       CELERY_BROKER_URL: redis://:local-redis-password@redis:6379/0
       TEMP_CLEANUP_INTERVAL_SECONDS: ${TEMP_CLEANUP_INTERVAL_SECONDS:-3600}

@@ -16,7 +16,27 @@ cp -a fixtures/T_drive ./T_drive  # 실행용 데이터 준비
 docker compose up -d --build
 ```
 
-Agent 실행 명령은 자동 감시 구현 후 추가합니다.
+대시보드 실행:
+
+```bash
+cd dashboard
+npm ci
+npm run dev
+```
+
+브라우저에서 `http://localhost:5173`에 접속합니다.
+
+파일 변경 시연 (각각 별도 터미널에서 실행):
+
+```bash
+uv run --project agent python agent/agent.py --root T_drive/eqA --equipment eqA --watch
+```
+
+```bash
+python3 scripts/demo_file_changes.py  # 다양한 파일과 폴더 변경 시연
+python3 scripts/demo_stress.py        # 빠른 파일 변경 부하
+python3 scripts/verify_file_formats.py  # 대표 확장자 수집·롤백 검증
+```
 
 ## 시스템 구성
 

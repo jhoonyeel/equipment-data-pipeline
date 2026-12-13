@@ -5,6 +5,11 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "local-development-only")
 DEBUG = False
 ALLOWED_HOSTS = ["localhost", "127.0.0.1", "server"]
+DASHBOARD_TRUSTED_ORIGINS = frozenset(
+    origin.strip() for origin in os.environ.get(
+        "DASHBOARD_TRUSTED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",") if origin.strip()
+)
 INSTALLED_APPS = ["django.contrib.contenttypes", "ingestion"]
 MIDDLEWARE = []
 ROOT_URLCONF = "config.urls"
@@ -76,5 +81,4 @@ if (not isinstance(AGENT_CREDENTIALS, dict)
                for k, v in AGENT_CREDENTIALS.items())
         or len(set(AGENT_CREDENTIALS.values())) != len(AGENT_CREDENTIALS)):
     raise ValueError("AGENT_CREDENTIALS에는 장비별로 서로 다른 키가 필요합니다.")
-OPERATOR_API_KEY = os.environ.get("OPERATOR_API_KEY", "local-operator-key")
 DATA_ROOT = Path(os.environ.get("DATA_ROOT", "/data"))

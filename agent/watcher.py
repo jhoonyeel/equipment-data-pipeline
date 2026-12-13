@@ -3,8 +3,6 @@
 import errno
 import hashlib
 import logging
-
-import requests
 import os
 import queue
 import sqlite3
@@ -12,6 +10,8 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
+
+import requests
 
 from incidents import report_pending_incidents
 from watchdog.events import FileSystemEventHandler
@@ -429,6 +429,40 @@ class CollectionWatcher:
                 logger.warning("Agent 오류 기록 전달을 재시도합니다.", exc_info=True)
             self.stopping.wait(max(1, self.interval))
 
+    def _local_status_counts(self):
+        """서버 작업과 중복될 수 있는 Agent 로컬 작업·실패를 따로 집계한다."""
+        with sqlite3.connect(self.state_dir / "state.sqlite3") as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            pending = db.execute("SELECT COUNT(*) FROM jobs WHERE equipment=?", (self.equipment,)).fetchone()[0] if "jobs" in tables else 0
+            failures = sum(
+                db.execute(f"SELECT COUNT(*) FROM {table} WHERE equipment=?", (self.equipment,)).fetchone()[0]
+                for table in ("capture_failures", "snapshot_losses") if table in tables
+            )
+        with self.lock:
+            retrying = len(self.send_retries)
+        return {"local_pending": pending, "local_retrying": retrying, "local_failures": failures}
+
+    def _heartbeat_worker(self):
+        while not self.stopping.is_set():
+            try:
+                with sqlite3.connect(self.state_dir / "state.sqlite3") as db:
+                    row = db.execute("SELECT status, failures FROM initial_collection WHERE equipment=?", (self.equipment,)).fetchone()
+                activity = "collecting" if row and row[0] == "collecting" else "watching"
+                if not self.recovery_complete.is_set():
+                    activity = "recovering"
+                if not self.observer.is_alive():
+                    activity = "error"
+                payload = {"activity": activity, "initial_failures": row[1] if row else 0, **self._local_status_counts()}
+                response = requests.post(f"{self.server}/api/agent/heartbeat/", headers={"X-Agent-Key": self.key, "X-Equipment-Id": self.equipment}, json=payload, timeout=2)
+                response.raise_for_status()
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code in (401, 403):
+                    logger.error("Agent 상태 보고 인증 실패")
+                    return
+            except (requests.RequestException, sqlite3.Error):
+                logger.warning("Agent 상태 보고 실패")
+            self.stopping.wait(15)
+
     def _retry_read_worker(self):
         while not self.stopping.wait(min(1.0, max(0.05, self.read_retry_interval))):
             now = time.monotonic()
@@ -535,6 +569,7 @@ class CollectionWatcher:
                 (self._send_worker, 4),
                 (self._initial_monitor, 1),
                 (self._report_worker, 1),
+                (self._heartbeat_worker, 1),
                 (self._retry_read_worker, 1),
                 (self._retry_send_worker, 1),
             ):

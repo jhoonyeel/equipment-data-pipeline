@@ -113,3 +113,13 @@ class RollbackEvent(models.Model):
     equipment_file = models.ForeignKey(EquipmentFile, on_delete=models.PROTECT)
     version = models.ForeignKey(FileVersion, on_delete=models.PROTECT)
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class AgentStatus(models.Model):
+    equipment_id = models.CharField(max_length=100, primary_key=True)
+    last_seen = models.DateTimeField()
+    activity = models.CharField(max_length=32)
+    initial_failures = models.PositiveIntegerField(default=0)
+    local_pending = models.PositiveIntegerField(null=True, blank=True)
+    local_retrying = models.PositiveIntegerField(null=True, blank=True)
+    local_failures = models.PositiveIntegerField(null=True, blank=True)

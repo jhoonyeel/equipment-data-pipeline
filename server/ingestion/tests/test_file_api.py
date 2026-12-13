@@ -27,14 +27,13 @@ class FileApiTests(TestCase):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.override = override_settings(
-            DATA_ROOT=Path(self.temp.name), OPERATOR_API_KEY="operator-test"
+            DATA_ROOT=Path(self.temp.name)
         )
         self.override.enable()
         self.addCleanup(self.override.disable)
         self.incoming = Path(self.temp.name) / "incoming"
         self.incoming.mkdir()
         self.operator = {
-            "HTTP_X_OPERATOR_KEY": "operator-test",
             "HTTP_HOST": "localhost",
         }
 
@@ -93,6 +92,105 @@ class FileApiTests(TestCase):
             RollbackEvent.objects.get().version_id, first.resolved_version_id
         )
 
+    def test_rollback_retry_rejects_unseen_request_after_active_version_changes(self):
+        first = self.capture(1, b"A")
+        second = self.capture(2, b"B")
+        item = EquipmentFile.objects.get(equipment_id="eqA", relative_path="data.csv")
+        request_id = uuid.uuid4()
+        payload = {"request_id": str(request_id), "version_id": first.resolved_version_id,
+                   "expected_active_version_id": second.resolved_version_id}
+        third = self.capture(3, b"C")
+        response = self.client.post(f"/api/files/{item.id}/rollbacks/", data=json.dumps(payload),
+                                    content_type="application/json", **self.operator)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["code"], "active_version_changed")
+        item.refresh_from_db()
+        self.assertEqual(item.active_version_id, third.resolved_version_id)
+        self.assertFalse(RollbackEvent.objects.filter(pk=request_id).exists())
+
+    def test_completed_rollback_retry_does_not_change_later_active_version(self):
+        first = self.capture(1, b"A")
+        second = self.capture(2, b"B")
+        item = EquipmentFile.objects.get(equipment_id="eqA", relative_path="data.csv")
+        payload = {"request_id": str(uuid.uuid4()), "version_id": first.resolved_version_id,
+                   "expected_active_version_id": second.resolved_version_id}
+        def submit():
+            return self.client.post(f"/api/files/{item.id}/rollbacks/", data=json.dumps(payload),
+                                    content_type="application/json", **self.operator)
+        self.assertEqual(submit().status_code, 201)
+        third = self.capture(3, b"C")
+        self.assertEqual(submit().status_code, 200)
+        item.refresh_from_db()
+        self.assertEqual(item.active_version_id, third.resolved_version_id)
+        self.assertEqual(RollbackEvent.objects.count(), 1)
+
+    def test_confirm_only_never_executes_unseen_request(self):
+        first = self.capture(1, b"A")
+        second = self.capture(2, b"B")
+        item = EquipmentFile.objects.get(equipment_id="eqA", relative_path="data.csv")
+        payload = {"request_id": str(uuid.uuid4()), "version_id": first.resolved_version_id,
+                   "confirm_only": True}
+        def submit():
+            return self.client.post(f"/api/files/{item.id}/rollbacks/", data=json.dumps(payload),
+                                    content_type="application/json", **self.operator)
+        self.assertEqual(submit().json()["code"], "rollback_rejected")
+        item.refresh_from_db()
+        self.assertEqual(item.active_version_id, second.resolved_version_id)
+        self.assertFalse(RollbackEvent.objects.exists())
+        payload["confirm_only"] = False
+        self.assertEqual(submit().status_code, 201)
+        self.capture(3, b"C")
+        payload["confirm_only"] = True
+        self.assertEqual(submit().status_code, 200)
+        item.refresh_from_db()
+        self.assertNotEqual(item.active_version_id, first.resolved_version_id)
+
+    def test_stale_rollback_rejected_when_active_version_returns_to_same_value(self):
+        first = self.capture(1, b"A")
+        second = self.capture(2, b"B")
+        item = EquipmentFile.objects.get(equipment_id="eqA", relative_path="data.csv")
+        self.assertEqual(self.rollback(item.id, first.resolved_version_id).status_code, 201)
+        before = self.client.get(f"/api/files/{item.id}/", **self.operator).json()["file"]
+        self.assertEqual(self.rollback(item.id, second.resolved_version_id).status_code, 201)
+        self.assertEqual(self.rollback(item.id, first.resolved_version_id).status_code, 201)
+        body = {"request_id": str(uuid.uuid4()), "version_id": second.resolved_version_id,
+                "expected_active_version_id": before["active_version_id"],
+                "expected_state_token": before["state_token"]}
+        response = self.client.post(f"/api/files/{item.id}/rollbacks/", data=json.dumps(body),
+                                    content_type="application/json", **self.operator)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["code"], "active_version_changed")
+        item.refresh_from_db()
+        self.assertEqual(item.active_version_id, first.resolved_version_id)
+        self.assertEqual(RollbackEvent.objects.count(), 3)
+
+    @override_settings(DASHBOARD_TRUSTED_ORIGINS={"http://localhost:5173"})
+    def test_rollback_requires_json_and_same_browser_origin(self):
+        first = self.capture(1, b"A")
+        second = self.capture(2, b"B")
+        item = EquipmentFile.objects.get(equipment_id="eqA", relative_path="data.csv")
+        body = json.dumps({"request_id": str(uuid.uuid4()), "version_id": first.resolved_version_id})
+        url = f"/api/files/{item.id}/rollbacks/"
+        for content_type, headers, status in (
+            ("text/plain", {"HTTP_ORIGIN": "http://evil.example"}, 415),
+            ("application/json", {"HTTP_ORIGIN": "http://evil.example"}, 403),
+            ("application/json", {"HTTP_ORIGIN": "null"}, 403),
+            ("application/json", {"HTTP_SEC_FETCH_SITE": "cross-site"}, 403),
+            ("application/json", {"HTTP_SEC_FETCH_SITE": "same-site"}, 403),
+        ):
+            with self.subTest(content_type=content_type, headers=headers):
+                response = self.client.post(url, data=body, content_type=content_type,
+                                            HTTP_HOST="localhost", **headers)
+                self.assertEqual(response.status_code, status)
+                item.refresh_from_db()
+                self.assertEqual(item.active_version_id, second.resolved_version_id)
+                self.assertFalse(RollbackEvent.objects.exists())
+        response = self.client.post(url, data=body, content_type="application/json",
+                                    HTTP_HOST="localhost", HTTP_ORIGIN="http://localhost:5173",
+                                    HTTP_SEC_FETCH_SITE="same-origin")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(RollbackEvent.objects.count(), 1)
+
     def test_short_lived_file_records_creation_and_deletion_without_version(self):
         for sequence, kind in ((1, "create_missing"), (2, "delete")):
             job_id = str(uuid.uuid4())
@@ -121,6 +219,25 @@ class FileApiTests(TestCase):
         )
         self.assertEqual(detail["versions"], [])
         self.assertIsNone(detail["file"]["active_version_id"])
+
+    def test_source_state_distinguishes_pending_delete_and_rollback(self):
+        item = EquipmentFile.objects.create(equipment_id="eqA", relative_path="data.csv")
+        Job.objects.create(equipment_id="eqA", relative_path="data.csv", sequence=1, sha256="a" * 64, state=Job.State.READY)
+        pending = self.client.get("/api/files/?equipment=eqA", **self.operator).json()["files"][0]
+        self.assertIsNone(pending["active_version_id"])
+        self.assertEqual(pending["source_state"], "unknown")
+        Job.objects.filter(equipment_id="eqA", relative_path="data.csv").delete()
+        first = self.capture(1, b"A")
+        self.assertEqual(self.client.get(f"/api/files/{item.id}/", **self.operator).json()["file"]["source_state"], "present")
+        deletion = Job.objects.create(equipment_id="eqA", relative_path="data.csv", sequence=2, sha256="", kind="delete", state=Job.State.READY)
+        store_job.run(str(deletion.id))
+        self.assertEqual(self.client.get(f"/api/files/{item.id}/", **self.operator).json()["file"]["source_state"], "deleted")
+        self.assertEqual(self.rollback(item.id, first.resolved_version_id).status_code, 201)
+        rolled_back = self.client.get(f"/api/files/{item.id}/", **self.operator).json()["file"]
+        self.assertEqual(rolled_back["active_version_id"], first.resolved_version_id)
+        self.assertEqual(rolled_back["source_state"], "deleted")
+        self.capture(3, b"B", event_kind="created")
+        self.assertEqual(self.client.get(f"/api/files/{item.id}/", **self.operator).json()["file"]["source_state"], "present")
 
     def test_delete_rollback_same_content_recreation_and_new_update(self):
         first = self.capture(1, b"A")
@@ -180,23 +297,10 @@ class FileApiTests(TestCase):
             1,
         )
 
-    def test_authorization_wrong_version_missing_file_and_replayed_id(self):
+    def test_wrong_version_missing_file_and_replayed_id(self):
         first = self.capture(1, b"A")
         other = self.capture(1, b"Z", equipment="eqB")
         item = EquipmentFile.objects.get(equipment_id="eqA")
-        self.assertEqual(
-            self.client.get("/api/files/", HTTP_HOST="localhost").status_code, 401
-        )
-        self.assertEqual(
-            self.rollback(
-                item.id,
-                first.resolved_version_id,
-                HTTP_HOST="localhost",
-                HTTP_X_AGENT_KEY="test-agent-eqA",
-                HTTP_X_EQUIPMENT_ID="eqA",
-            ).status_code,
-            401,
-        )
         self.assertEqual(
             self.rollback(item.id, other.resolved_version_id).status_code, 404
         )
@@ -208,9 +312,9 @@ class FileApiTests(TestCase):
             self.rollback(item.id, other.resolved_version_id, key).status_code, 409
         )
         Path(first.resolved_version.stored_path).write_bytes(b"corrupt")
-        self.assertEqual(
-            self.rollback(item.id, first.resolved_version_id).status_code, 409
-        )
+        damaged = self.rollback(item.id, first.resolved_version_id)
+        self.assertEqual(damaged.status_code, 409)
+        self.assertEqual(damaged.json()["code"], "rollback_rejected")
         Path(first.resolved_version.stored_path).unlink()
         self.assertEqual(
             self.rollback(item.id, first.resolved_version_id).status_code, 409
@@ -261,7 +365,7 @@ class RollbackConcurrencyTests(TransactionTestCase):
         with (
             TemporaryDirectory() as directory,
             override_settings(
-                DATA_ROOT=Path(directory), OPERATOR_API_KEY="operator-test"
+                DATA_ROOT=Path(directory)
             ),
         ):
             incoming = Path(directory) / "incoming"
@@ -313,7 +417,6 @@ class RollbackConcurrencyTests(TransactionTestCase):
                             ),
                             content_type="application/json",
                             HTTP_HOST="localhost",
-                            HTTP_X_OPERATOR_KEY="operator-test",
                         )
                         .status_code
                     )
@@ -346,7 +449,7 @@ class RollbackConcurrencyTests(TransactionTestCase):
         with (
             TemporaryDirectory() as directory,
             override_settings(
-                DATA_ROOT=Path(directory), OPERATOR_API_KEY="operator-test"
+                DATA_ROOT=Path(directory)
             ),
         ):
             incoming = Path(directory) / "incoming"
@@ -383,7 +486,6 @@ class RollbackConcurrencyTests(TransactionTestCase):
                             ),
                             content_type="application/json",
                             HTTP_HOST="localhost",
-                            HTTP_X_OPERATOR_KEY="operator-test",
                         )
                         .status_code
                     )
@@ -402,7 +504,7 @@ class RollbackConcurrencyTests(TransactionTestCase):
         with (
             TemporaryDirectory() as directory,
             override_settings(
-                DATA_ROOT=Path(directory), OPERATOR_API_KEY="operator-test"
+                DATA_ROOT=Path(directory)
             ),
         ):
             incoming = Path(directory) / "incoming"
@@ -452,7 +554,6 @@ class RollbackConcurrencyTests(TransactionTestCase):
                         ),
                         content_type="application/json",
                         HTTP_HOST="localhost",
-                        HTTP_X_OPERATOR_KEY="operator-test",
                     )
                     return response.status_code
                 finally:
