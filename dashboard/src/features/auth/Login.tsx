@@ -2,10 +2,9 @@ import { useState, type SubmitEvent } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { Button } from '@/components/ui/button';
 import { dashboardApi } from '@/api/dashboard';
-import type { Session } from '@/types/models';
 
 type LoginProps = {
-  onLogin: (session: Session) => void;
+  onLogin: () => Promise<void>;
 };
 
 export function Login({ onLogin }: LoginProps) {

@@ -35,6 +35,57 @@ test('잘못된 로그인은 거부하고 올바른 계정은 대시보드에 �
   await expect(page.getByRole('heading', { name: '운영자 로그인' })).toBeVisible();
 });
 
+test('로그아웃 후 세션과 사용자 데이터를 지우고 다시 로그인할 때 새로 조회한다', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await page.getByLabel('비밀번호').fill('local-dashboard-password');
+  await page.getByRole('button', { name: '로그인' }).click();
+  await expect(page.getByRole('heading', { name: '장비 데이터 관리' })).toBeVisible();
+  await expect(page.getByText('이 위치에 수집된 파일이 없습니다')).toBeVisible();
+
+  let releaseSession: () => void = () => {};
+  let markSessionStarted: () => void = () => {};
+  const sessionGate = new Promise<void>((resolve) => {
+    releaseSession = resolve;
+  });
+  const sessionStarted = new Promise<void>((resolve) => {
+    markSessionStarted = resolve;
+  });
+  await page.route('**/api/session/', async (route) => {
+    if (route.request().method() === 'GET') {
+      markSessionStarted();
+      await sessionGate;
+    }
+    await route.continue();
+  });
+
+  await page.getByRole('button', { name: '로그아웃' }).click();
+  await sessionStarted;
+  await expect(page.getByText('로그인 상태 확인 중…')).toBeVisible();
+  await expect(page.getByRole('heading', { name: '장비 데이터 관리' })).not.toBeVisible();
+  expect((await page.request.get(`${api}/api/files/?equipment=eqA`)).status()).toBe(401);
+  releaseSession();
+  await expect(page.getByRole('heading', { name: '운영자 로그인' })).toBeVisible();
+  await page.unroute('**/api/session/');
+
+  let releaseFiles: () => void = () => {};
+  const filesGate = new Promise<void>((resolve) => {
+    releaseFiles = resolve;
+  });
+  await page.route('**/api/files/?*', async (route) => {
+    await filesGate;
+    await route.continue();
+  });
+  await page.getByLabel('비밀번호').fill('local-dashboard-password');
+  await page.getByRole('button', { name: '로그인' }).click();
+  await expect(page.getByRole('heading', { name: '장비 데이터 관리' })).toBeVisible();
+  await expect(page.getByText('파일을 불러오는 중입니다…')).toBeVisible();
+  await expect(page.getByText('이 위치에 수집된 파일이 없습니다')).not.toBeVisible();
+  releaseFiles();
+  await expect(page.getByText('이 위치에 수집된 파일이 없습니다')).toBeVisible();
+});
+
 test('Agent가 수집한 파일을 탐색하고 삭제 이력에서 이전 버전을 복원한다', async ({ page }) => {
   const temp = await mkdtemp(path.join(tmpdir(), 'dashboard-e2e-'));
   const root = path.join(temp, 'source');
