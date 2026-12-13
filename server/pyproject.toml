@@ -1,0 +1,9 @@
+[project]
+name = "equipment-server"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "Django>=5.1,<5.3",
+    "celery[redis]>=5.4,<6",
+    "psycopg[binary]>=3.2,<4",
+]
