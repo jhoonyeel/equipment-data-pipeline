@@ -16,7 +16,7 @@ docker compose up -d --build
 uv run --project agent python agent/agent.py --root T_drive/eqA --equipment eqA --file measurement_20261208.csv
 ```
 
-Agent는 작업 ID와 서버 상태를 출력하고, 서버가 저장 완료를 확인하면 로컬 사본을 정리합니다. 실행용 테스트 키는 기본값 `local-agent-key`이며, 변경하려면 Compose와 Agent 양쪽에 같은 `AGENT_API_KEY` 환경 변수를 설정합니다. 기본값은 로컬 시연에만 사용합니다. Agent 상태는 `.agent-state/`에 보관됩니다. 실패로 사본이 남은 경우 출력된 작업 ID를 `--file` 대신 `--resume <작업 ID>`에 지정할 수 있습니다. 수신 중단의 자동 복구는 아직 구현되지 않았으며 큐 장애 복구도 일부 상황만 검증했습니다.
+Agent는 작업 ID와 서버 상태를 출력하고, 서버가 저장 완료를 확인하면 로컬 사본을 정리합니다. Compose는 로컬 시연용으로 `eqA`에만 `local-agent-key`를 등록합니다. 실제 설정과 장비별 키 교체는 [Agent 인증](guides/agent-authentication.md)을 참고합니다. Agent 상태는 `.agent-state/`에 보관됩니다. 실패로 사본이 남은 경우 출력된 작업 ID를 `--file` 대신 `--resume <작업 ID>`에 지정할 수 있습니다. 수신 중단의 자동 복구는 아직 구현되지 않았으며 큐 장애 복구도 일부 상황만 검증했습니다.
 
 Agent 테스트는 `cd agent`로 이동한 뒤 `uv run python -m unittest discover -s tests`로 실행합니다. 서버 테스트는 Compose의 DB를 실행한 뒤 프로젝트 루트에서 `docker compose run --rm server python manage.py test ingestion`으로 실행합니다.
 
