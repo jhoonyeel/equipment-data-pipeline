@@ -66,7 +66,11 @@ CELERY_BEAT_SCHEDULE = {
 # 장비별 키를 JSON 객체로 지정한다. 설정이 없으면 Agent 요청을 모두 거부한다.
 import json
 
-AGENT_CREDENTIALS = json.loads(os.environ.get("AGENT_CREDENTIALS", "{}"))
+_agent_credentials = os.environ.get("AGENT_CREDENTIALS")
+_demo_key = os.environ.get("AGENT_DEMO_KEY")
+AGENT_CREDENTIALS = json.loads(_agent_credentials) if _agent_credentials else (
+    {"eqA": _demo_key} if _demo_key else {}
+)
 if (not isinstance(AGENT_CREDENTIALS, dict)
         or any(not isinstance(k, str) or not isinstance(v, str) or not v
                for k, v in AGENT_CREDENTIALS.items())
