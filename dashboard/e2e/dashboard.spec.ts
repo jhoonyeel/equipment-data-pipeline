@@ -105,6 +105,38 @@ test('Agent가 수집한 파일을 탐색하고 삭제 이력에서 이전 버�
     await expect
       .poll(async () => (await getDetail())?.versions.length, { timeout: 40_000 })
       .toBe(2);
+    // 다른 출처에서 no-cors 단순 요청과 JSON 요청을 보내도 서버 상태는 바뀌지 않는다.
+    const beforeAttack = await getDetail();
+    const attackBody = JSON.stringify({
+      request_id: crypto.randomUUID(),
+      version_id: originalVersion,
+    });
+    await page.evaluate(
+      async ({ url, body }) => {
+        await fetch(url, {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: { 'Content-Type': 'text/plain' },
+          body,
+        });
+        try {
+          await fetch(url, {
+            method: 'POST',
+            mode: 'cors',
+            headers: { 'Content-Type': 'application/json' },
+            body,
+          });
+        } catch {
+          // 다른 출처의 JSON 요청은 브라우저의 사전 요청 단계에서 차단된다.
+        }
+      },
+      { url: `${api}/api/files/${fileId}/rollbacks/`, body: attackBody },
+    );
+    const afterAttack = await getDetail();
+    expect(afterAttack.file.active_version_id).toBe(beforeAttack.file.active_version_id);
+    expect(
+      afterAttack.events.filter((event: { kind: string }) => event.kind === 'rollback'),
+    ).toHaveLength(0);
     await unlink(file);
     await expect
       .poll(async () => (await getDetail())?.file.active_version_id, { timeout: 40_000 })

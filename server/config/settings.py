@@ -5,6 +5,11 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "local-development-only")
 DEBUG = False
 ALLOWED_HOSTS = ["localhost", "127.0.0.1", "server"]
+DASHBOARD_TRUSTED_ORIGINS = frozenset(
+    origin.strip() for origin in os.environ.get(
+        "DASHBOARD_TRUSTED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",") if origin.strip()
+)
 INSTALLED_APPS = ["django.contrib.contenttypes", "ingestion"]
 MIDDLEWARE = []
 ROOT_URLCONF = "config.urls"

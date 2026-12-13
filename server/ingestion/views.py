@@ -178,6 +178,15 @@ def version_content(request, file_id, version_id):
 @csrf_exempt
 @require_http_methods(["POST"])
 def rollback(request, file_id):
+    # 브라우저의 다른 출처에서 보내는 단순 요청은 롤백을 실행하지 않는다.
+    if request.content_type != "application/json":
+        return JsonResponse({"error": "JSON 요청이 필요합니다."}, status=415)
+    origin = request.headers.get("Origin")
+    if origin is not None and origin != f"{request.scheme}://{request.get_host()}" and origin not in settings.DASHBOARD_TRUSTED_ORIGINS:
+        return JsonResponse({"error": "허용되지 않은 요청 출처입니다."}, status=403)
+    fetch_site = request.headers.get("Sec-Fetch-Site")
+    if fetch_site and fetch_site not in ("same-origin", "none"):
+        return JsonResponse({"error": "허용되지 않은 요청 출처입니다."}, status=403)
     try:
         data = json.loads(request.body)
         if (

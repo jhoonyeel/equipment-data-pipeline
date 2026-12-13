@@ -164,6 +164,33 @@ class FileApiTests(TestCase):
         self.assertEqual(item.active_version_id, first.resolved_version_id)
         self.assertEqual(RollbackEvent.objects.count(), 3)
 
+    @override_settings(DASHBOARD_TRUSTED_ORIGINS={"http://localhost:5173"})
+    def test_rollback_requires_json_and_same_browser_origin(self):
+        first = self.capture(1, b"A")
+        second = self.capture(2, b"B")
+        item = EquipmentFile.objects.get(equipment_id="eqA", relative_path="data.csv")
+        body = json.dumps({"request_id": str(uuid.uuid4()), "version_id": first.resolved_version_id})
+        url = f"/api/files/{item.id}/rollbacks/"
+        for content_type, headers, status in (
+            ("text/plain", {"HTTP_ORIGIN": "http://evil.example"}, 415),
+            ("application/json", {"HTTP_ORIGIN": "http://evil.example"}, 403),
+            ("application/json", {"HTTP_ORIGIN": "null"}, 403),
+            ("application/json", {"HTTP_SEC_FETCH_SITE": "cross-site"}, 403),
+            ("application/json", {"HTTP_SEC_FETCH_SITE": "same-site"}, 403),
+        ):
+            with self.subTest(content_type=content_type, headers=headers):
+                response = self.client.post(url, data=body, content_type=content_type,
+                                            HTTP_HOST="localhost", **headers)
+                self.assertEqual(response.status_code, status)
+                item.refresh_from_db()
+                self.assertEqual(item.active_version_id, second.resolved_version_id)
+                self.assertFalse(RollbackEvent.objects.exists())
+        response = self.client.post(url, data=body, content_type="application/json",
+                                    HTTP_HOST="localhost", HTTP_ORIGIN="http://localhost:5173",
+                                    HTTP_SEC_FETCH_SITE="same-origin")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(RollbackEvent.objects.count(), 1)
+
     def test_short_lived_file_records_creation_and_deletion_without_version(self):
         for sequence, kind in ((1, "create_missing"), (2, "delete")):
             job_id = str(uuid.uuid4())
