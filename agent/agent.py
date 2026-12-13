@@ -109,7 +109,7 @@ def prepare_collection_job(root, relative, equipment, state_dir):
                     (equipment, relative, sequence),
                 )
                 db.execute(
-                    "INSERT INTO jobs VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO jobs (id, equipment, path, sequence, sha256) VALUES (?, ?, ?, ?, ?)",
                     (job_id, equipment, relative, sequence, digest.hexdigest()),
                 )
                 db.execute(
@@ -130,6 +130,40 @@ def prepare_collection_job(root, relative, equipment, state_dir):
     return job_id
 
 
+def prepare_deletion_job(relative, equipment, state_dir):
+    """기존 파일의 삭제를 같은 파일별 순서에 기록한다."""
+    with sqlite3.connect(state_dir / "state.sqlite3") as db:
+        db.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+        if "kind" not in columns:
+            db.execute(
+                "ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'content'"
+            )
+        observed = db.execute(
+            "SELECT 1 FROM observed WHERE equipment=? AND path=?", (equipment, relative)
+        ).fetchone()
+        if not observed:
+            return None
+        row = db.execute(
+            "SELECT value FROM sequences WHERE equipment=? AND path=?",
+            (equipment, relative),
+        ).fetchone()
+        sequence = (row[0] if row else 0) + 1
+        job_id = str(uuid.uuid4())
+        db.execute(
+            "UPDATE sequences SET value=? WHERE equipment=? AND path=?",
+            (sequence, equipment, relative),
+        )
+        db.execute(
+            "INSERT INTO jobs (id,equipment,path,sequence,sha256,kind) VALUES (?,?,?,?,?,?)",
+            (job_id, equipment, relative, sequence, "", "delete"),
+        )
+        db.execute(
+            "DELETE FROM observed WHERE equipment=? AND path=?", (equipment, relative)
+        )
+        return job_id
+
+
 def send(job_id, state_dir, server, key, interval):
     """같은 Agent 프로세스에서 동일 사본을 중복 전송·정리하지 않는다."""
     lock_key = (str(state_dir.resolve()), job_id)
@@ -144,12 +178,16 @@ def send(job_id, state_dir, server, key, interval):
 
 def _send(job_id, state_dir, server, key, interval):
     with sqlite3.connect(state_dir / "state.sqlite3") as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
         row = db.execute(
-            "SELECT equipment, path, sequence, sha256 FROM jobs WHERE id=?", (job_id,)
+            "SELECT equipment, path, sequence, sha256"
+            + (", kind" if "kind" in columns else ", 'content'")
+            + " FROM jobs WHERE id=?",
+            (job_id,),
         ).fetchone()
     if not row:
         raise ValueError("로컬 작업 기록에서 해당 작업을 찾을 수 없습니다.")
-    equipment, relative, sequence, sha256 = row
+    equipment, relative, sequence, sha256, kind = row
     headers = {
         "X-Agent-Key": key,
         "X-Job-Id": job_id,
@@ -160,16 +198,29 @@ def _send(job_id, state_dir, server, key, interval):
     }
     while True:
         try:
-            with (
-                snapshot_lock(state_dir, job_id),
-                (state_dir / job_id).open("rb") as payload,
-            ):
+            if kind == "delete":
                 response = requests.post(
-                    f"{server}/api/jobs/",
-                    headers=headers,
-                    files={"file": ("snapshot", payload)},
+                    f"{server}/api/deletions/",
+                    headers={"X-Agent-Key": key},
+                    json={
+                        "id": job_id,
+                        "equipment": equipment,
+                        "path": relative,
+                        "sequence": sequence,
+                    },
                     timeout=30,
                 )
+            else:
+                with (
+                    snapshot_lock(state_dir, job_id),
+                    (state_dir / job_id).open("rb") as payload,
+                ):
+                    response = requests.post(
+                        f"{server}/api/jobs/",
+                        headers=headers,
+                        files={"file": ("snapshot", payload)},
+                        timeout=30,
+                    )
             response.raise_for_status()
             break
         except requests.RequestException as exc:
@@ -223,10 +274,14 @@ def _send(job_id, state_dir, server, key, interval):
         if missing_sequence is not None:
             with sqlite3.connect(state_dir / "state.sqlite3") as db:
                 previous = db.execute(
-                    "SELECT id FROM jobs WHERE equipment=? AND path=? AND sequence=?",
+                    "SELECT id"
+                    + (", kind" if "kind" in columns else ", 'content'")
+                    + " FROM jobs WHERE equipment=? AND path=? AND sequence=?",
                     (equipment, relative, missing_sequence),
                 ).fetchone()
-            if previous and (state_dir / previous[0]).is_file():
+            if previous and (
+                previous[1] == "delete" or (state_dir / previous[0]).is_file()
+            ):
                 try:
                     send(previous[0], state_dir, server, key, interval)
                 except (requests.RequestException, ValueError, FileNotFoundError):
@@ -344,7 +399,15 @@ def main():
     server = args.server.rstrip("/")
     available_jobs = []
     for job_id in old_jobs:
-        if (args.state_dir / job_id).is_file():
+        with sqlite3.connect(args.state_dir / "state.sqlite3") as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+            kind = db.execute(
+                "SELECT "
+                + ("kind" if "kind" in columns else "'content'")
+                + " FROM jobs WHERE id=?",
+                (job_id,),
+            ).fetchone()
+        if (kind and kind[0] == "delete") or (args.state_dir / job_id).is_file():
             available_jobs.append(job_id)
         else:
             print(f"남은 사본이 없습니다: {job_id}", flush=True)

@@ -1,5 +1,6 @@
 """장비 폴더를 감시하고 파일 확보와 전송을 별도로 수행한다."""
 
+import errno
 import hashlib
 import logging
 import os
@@ -9,8 +10,11 @@ import threading
 import time
 from pathlib import Path
 
+from incidents import report_pending_incidents
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
+
+from agent import prepare_deletion_job
 
 logger = logging.getLogger(__name__)
 
@@ -258,6 +262,10 @@ class CollectionWatcher:
                             "SELECT 1 FROM jobs WHERE id=?", (job_id,)
                         ).fetchone()
                     )
+            except FileNotFoundError:
+                self._record_missing_snapshot(job_id)
+                logger.warning("전송할 Agent 사본이 없습니다: %s", job_id)
+                failed = True
             except Exception:
                 logger.exception("작업 전송 실패: %s", job_id)
                 failed = True
@@ -266,6 +274,49 @@ class CollectionWatcher:
                     for relative in self.initial_jobs.pop(job_id, set()):
                         self._finish_initial(relative, failed)
                 self.send_queue.task_done()
+
+    def _record_missing_snapshot(self, job_id):
+        with sqlite3.connect(self.state_dir / "state.sqlite3") as db:
+            db.execute(
+                "INSERT OR IGNORE INTO snapshot_losses (id, equipment, path, sequence, reason) SELECT id, equipment, path, sequence, ? FROM jobs WHERE id=?",
+                ("Agent 사본을 찾을 수 없습니다.", job_id),
+            )
+
+    def _report_worker(self):
+        while not self.stopping.is_set():
+            try:
+                report_pending_incidents(
+                    self.state_dir, self.equipment, self.server, self.key
+                )
+            except Exception:
+                logger.warning("Agent 오류 기록 전달을 재시도합니다.", exc_info=True)
+            self.stopping.wait(max(1, self.interval))
+
+    def _reconcile_deleted(self):
+        database = self.state_dir / "state.sqlite3"
+        with sqlite3.connect(database) as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='observed'"
+            ).fetchone():
+                return
+            paths = [
+                row[0]
+                for row in db.execute(
+                    "SELECT path FROM observed WHERE equipment=?", (self.equipment,)
+                )
+            ]
+        for relative in paths:
+            try:
+                (self.root / relative).stat()
+            except OSError as exc:
+                if exc.errno != errno.ENOENT or not self.root.is_dir():
+                    logger.warning(
+                        "경로를 확인하지 못해 삭제를 확정하지 않습니다: %s", relative
+                    )
+                    continue
+                job_id = prepare_deletion_job(relative, self.equipment, self.state_dir)
+                if job_id:
+                    self.send_queue.put(job_id)
 
     def start(self):
         if not self.root.is_dir():
@@ -282,20 +333,33 @@ class CollectionWatcher:
         self.observer.schedule(_Events(self), str(self.root), recursive=True)
         self.observer.start()
         try:
+            self._reconcile_deleted()
             for target, count in (
                 (self._capture_worker, 2),
                 (self._send_worker, 4),
                 (self._initial_monitor, 1),
+                (self._report_worker, 1),
             ):
                 for _ in range(count):
                     thread = threading.Thread(target=target, daemon=True)
                     thread.start()
                     self.threads.append(thread)
             for job_id in self.pending(self.state_dir, self.equipment):
-                if (self.state_dir / job_id).is_file():
+                with sqlite3.connect(self.state_dir / "state.sqlite3") as db:
+                    columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+                    kind = db.execute(
+                        "SELECT "
+                        + ("kind" if "kind" in columns else "'content'")
+                        + " FROM jobs WHERE id=?",
+                        (job_id,),
+                    ).fetchone()
+                if (kind and kind[0] == "delete") or (
+                    self.state_dir / job_id
+                ).is_file():
                     self.send_queue.put(job_id)
                 else:
                     logger.warning("남은 사본이 없습니다: %s", job_id)
+                    self._record_missing_snapshot(job_id)
             self.discover(self.root, True, initial=True)
             with self.lock:
                 self.initial_scan_done = True
