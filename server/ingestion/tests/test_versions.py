@@ -76,6 +76,10 @@ class VersionDeduplicationTests(TestCase):
 
             self.assertEqual(FileVersion.objects.count(), 2)
             self.assertEqual(FileEvent.objects.count(), 3)
+            self.assertEqual(
+                list(FileEvent.objects.order_by("id").values_list("kind", flat=True)),
+                ["created", "modified", "modified"],
+            )
             self.assertEqual(jobs[0].resolved_version_id, jobs[2].resolved_version_id)
             file_state = EquipmentFile.objects.get(
                 equipment_id="eqA", relative_path="result.csv"
@@ -157,3 +161,196 @@ class VersionDeduplicationTests(TestCase):
                 jobs[0].resolved_version_id, jobs[1].resolved_version_id
             )
             self.assertTrue(Path(jobs[1].resolved_version.stored_path).is_file())
+
+
+class MissingIncomingVersionRecoveryTests(TestCase):
+    def test_matching_verified_version_resolves_missing_incoming_in_order(self):
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            content = b"original"
+            incoming = Path(directory) / "incoming"
+            incoming.mkdir()
+            first = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="file.csv",
+                sequence=1,
+                sha256=hashlib.sha256(content).hexdigest(),
+                state=Job.State.READY,
+            )
+            (incoming / str(first.id)).write_bytes(content)
+            store_job.run(str(first.id))
+            first.refresh_from_db()
+            recovered = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="file.csv",
+                sequence=2,
+                sha256=first.sha256,
+                state=Job.State.READY,
+            )
+            later = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="file.csv",
+                sequence=3,
+                sha256=first.sha256,
+                state=Job.State.READY,
+            )
+            store_job.run(str(later.id))
+            later.refresh_from_db()
+            self.assertEqual(later.state, Job.State.READY)
+            store_job.run(str(recovered.id))
+            store_job.run(str(recovered.id))
+            recovered.refresh_from_db()
+            self.assertEqual(recovered.state, Job.State.COMPLETE)
+            self.assertEqual(recovered.resolved_version_id, first.resolved_version_id)
+            self.assertEqual(FileEvent.objects.filter(job=recovered).count(), 1)
+            store_job.run(str(later.id))
+            later.refresh_from_db()
+            self.assertEqual(later.state, Job.State.COMPLETE)
+            file_state = EquipmentFile.objects.get(
+                equipment_id="eqA", relative_path="file.csv"
+            )
+            self.assertEqual(file_state.last_sequence, 3)
+            self.assertEqual(file_state.active_version_id, first.resolved_version_id)
+            self.assertEqual(FileVersion.objects.count(), 1)
+
+    def test_corrupted_version_is_not_reused(self):
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            content = b"expected"
+            old = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="file.csv",
+                sequence=1,
+                sha256=hashlib.sha256(content).hexdigest(),
+                state=Job.State.COMPLETE,
+            )
+            path = Path(directory) / "version"
+            path.write_bytes(b"corrupted")
+            version = FileVersion.objects.create(
+                job=old, stored_path=str(path), sha256=old.sha256
+            )
+            EquipmentFile.objects.create(
+                equipment_id="eqA",
+                relative_path="file.csv",
+                last_sequence=1,
+                active_version=version,
+            )
+            new = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="file.csv",
+                sequence=2,
+                sha256=old.sha256,
+                state=Job.State.READY,
+            )
+            with self.assertRaises(FileNotFoundError):
+                store_job.run(str(new.id))
+            new.refresh_from_db()
+            self.assertEqual(new.state, Job.State.FAILED)
+            self.assertIsNone(new.resolved_version_id)
+            self.assertEqual(
+                EquipmentFile.objects.get(
+                    equipment_id="eqA", relative_path="file.csv"
+                ).last_sequence,
+                1,
+            )
+
+    def test_other_equipment_or_path_is_not_used_for_missing_incoming(self):
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            content = b"same"
+            old = Job.objects.create(
+                equipment_id="eqB",
+                relative_path="file.csv",
+                sequence=1,
+                sha256=hashlib.sha256(content).hexdigest(),
+                state=Job.State.COMPLETE,
+            )
+            path = Path(directory) / "version"
+            path.write_bytes(content)
+            FileVersion.objects.create(
+                job=old, stored_path=str(path), sha256=old.sha256
+            )
+            new = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="file.csv",
+                sequence=1,
+                sha256=old.sha256,
+                state=Job.State.READY,
+            )
+            with self.assertRaises(FileNotFoundError):
+                store_job.run(str(new.id))
+            new.refresh_from_db()
+            self.assertEqual(new.state, Job.State.FAILED)
+            self.assertIsNone(new.resolved_version_id)
+
+    def test_failed_job_is_rescheduled_if_verified_version_is_available(self):
+        from unittest.mock import patch
+
+        from ..tasks import recover_pending_jobs
+
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            content = b"known"
+            old = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="file.csv",
+                sequence=1,
+                sha256=hashlib.sha256(content).hexdigest(),
+                state=Job.State.COMPLETE,
+            )
+            path = Path(directory) / "version"
+            path.write_bytes(content)
+            version = FileVersion.objects.create(
+                job=old, stored_path=str(path), sha256=old.sha256
+            )
+            EquipmentFile.objects.create(
+                equipment_id="eqA",
+                relative_path="file.csv",
+                last_sequence=1,
+                active_version=version,
+            )
+            new = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="file.csv",
+                sequence=2,
+                sha256=old.sha256,
+                state=Job.State.FAILED,
+            )
+            response = self.client.get(
+                f"/api/jobs/{new.id}/",
+                HTTP_HOST="localhost",
+                HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+            )
+            self.assertTrue(response.json()["server_recovery"])
+            self.assertFalse(response.json()["retransmit"])
+            successor = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="file.csv",
+                sequence=3,
+                sha256=old.sha256,
+                state=Job.State.READY,
+            )
+            skip = self.client.post(
+                f"/api/jobs/{successor.id}/skip-missing/",
+                {"sequence": 2},
+                HTTP_HOST="localhost",
+                HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+            )
+            self.assertEqual(skip.json()["state"], "waiting")
+            with patch.object(store_job, "delay") as enqueue:
+                recover_pending_jobs.run()
+            new.refresh_from_db()
+            self.assertEqual(new.state, Job.State.READY)
+            enqueue.assert_any_call(str(new.id))
+            store_job.run(str(new.id))
+            new.refresh_from_db()
+            self.assertEqual(new.state, Job.State.COMPLETE)
+            self.assertEqual(new.resolved_version_id, version.id)

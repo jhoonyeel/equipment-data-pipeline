@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import time
 import uuid
@@ -8,11 +9,27 @@ from uuid import UUID
 from celery import shared_task
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
-from .models import EquipmentFile, FileEvent, FileVersion, Job
+from .models import AgentIncident, EquipmentFile, FileEvent, FileVersion, Job
+from .recovery_files import find_verified_version, has_server_copy
 
 logger = logging.getLogger(__name__)
+
+
+def _remove_empty_job_dir(path, job_id, cutoff):
+    if path.stat().st_mtime > cutoff:
+        return
+    with transaction.atomic():
+        job = Job.objects.select_for_update().filter(pk=job_id).first()
+        if job and job.state in (Job.State.RECEIVING, Job.State.PROCESSING):
+            return
+        try:
+            path.rmdir()
+        except OSError:
+            # 다른 파일이나 시도가 있으면 다음 검사에 맡긴다.
+            pass
 
 
 @shared_task(bind=True, max_retries=None)
@@ -41,6 +58,43 @@ def store_job(self, job_id):
                 job.error = "이미 반영된 순서 번호를 다른 작업에서 사용했습니다."
                 job.save(update_fields=["state", "error"])
                 return
+            if job.kind == "delete":
+                FileEvent.objects.get_or_create(job=job, defaults={"kind": "deleted"})
+                equipment_file.active_version = None
+                equipment_file.last_sequence = job.sequence
+                equipment_file.save(update_fields=["active_version", "last_sequence"])
+                job.state = Job.State.COMPLETE
+                job.save(update_fields=["state"])
+                return
+            if not source.is_file():
+                version = find_verified_version(job)
+                if version is not None:
+                    event_kind = (
+                        "modified" if equipment_file.active_version_id else "created"
+                    )
+                    FileEvent.objects.get_or_create(
+                        job=job, defaults={"kind": event_kind}
+                    )
+                    job.resolved_version = version
+                    job.state = Job.State.COMPLETE
+                    job.error = ""
+                    job.attempt_id = None
+                    job.progress_at = timezone.now()
+                    job.save(
+                        update_fields=[
+                            "resolved_version",
+                            "state",
+                            "error",
+                            "attempt_id",
+                            "progress_at",
+                        ]
+                    )
+                    equipment_file.last_sequence = job.sequence
+                    equipment_file.active_version = version
+                    equipment_file.save(
+                        update_fields=["last_sequence", "active_version"]
+                    )
+                    return
             successor_exists = Job.objects.filter(
                 equipment_id=job.equipment_id,
                 relative_path=job.relative_path,
@@ -114,7 +168,8 @@ def store_job(self, job_id):
                 version = FileVersion.objects.create(
                     job=job, stored_path=str(destination), sha256=job.sha256
                 )
-            FileEvent.objects.get_or_create(job=job, defaults={"kind": "created"})
+            event_kind = "modified" if equipment_file.active_version_id else "created"
+            FileEvent.objects.get_or_create(job=job, defaults={"kind": event_kind})
             job.resolved_version = version
             job.state = Job.State.COMPLETE
             job.error = ""
@@ -147,7 +202,27 @@ def store_job(self, job_id):
             job.failure_count += 1
             job.error = str(exc)
             job.attempt_id = None
-            job.state = Job.State.FAILED if missing_source else Job.State.RETRYING
+            agent_lost = (
+                AgentIncident.objects.filter(
+                    job_id=job.id, kind="snapshot_removed"
+                ).exists()
+                or AgentIncident.objects.filter(
+                    equipment_id=job.equipment_id,
+                    kind="local_state_lost",
+                    created_at__gte=job.created_at,
+                ).exists()
+            )
+            removed = missing_source and not has_server_copy(job_id, job) and agent_lost
+            if removed:
+                job.state = Job.State.LOST
+                job.error = (
+                    "Agent와 서버에 복구 가능한 사본이 없어 수집 내용이 손실됐습니다."
+                )
+                AgentIncident.objects.filter(
+                    job_id=job.id, kind="snapshot_removed"
+                ).update(confirmed_loss=True)
+            else:
+                job.state = Job.State.FAILED if missing_source else Job.State.RETRYING
             job.save(update_fields=["state", "attempt_id", "error", "failure_count"])
         if missing_source:
             raise
@@ -179,18 +254,142 @@ def store_job(self, job_id):
 @shared_task
 def recover_pending_jobs():
     """DB에 남은 준비·재시도 작업을 큐에 다시 등록한다."""
+    receive_cutoff = timezone.now() - timedelta(
+        seconds=settings.RECEIVE_TIMEOUT_SECONDS
+    )
+    stale_condition = Q(receive_progress_at__lt=receive_cutoff) | Q(
+        receive_progress_at__isnull=True, created_at__lt=receive_cutoff
+    )
+    stale_receives = Job.objects.filter(
+        stale_condition, state=Job.State.RECEIVING
+    ).values_list("id", flat=True)
+    for job_id in stale_receives.iterator():
+        with transaction.atomic():
+            job = (
+                Job.objects.select_for_update()
+                .filter(stale_condition, pk=job_id, state=Job.State.RECEIVING)
+                .first()
+            )
+            if job is None:
+                continue
+            received = settings.DATA_ROOT / "incoming" / str(job.id)
+            if received.is_file():
+                try:
+                    digest = hashlib.sha256()
+                    with received.open("rb") as payload:
+                        for chunk in iter(lambda: payload.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                    if digest.hexdigest() == job.sha256:
+                        job.state = Job.State.READY
+                        job.error = ""
+                    else:
+                        received.unlink()
+                        job.state = Job.State.FAILED
+                        job.error = (
+                            "수신 파일의 해시가 일치하지 않아 재전송이 필요합니다."
+                        )
+                except OSError:
+                    logger.warning(
+                        "수신 파일을 확인하지 못했습니다. 작업 ID: %s",
+                        job.id,
+                        exc_info=True,
+                    )
+                    continue
+            else:
+                job.state = Job.State.FAILED
+                job.error = "수신 진행이 중단되어 재전송이 필요합니다."
+            if (
+                job.state == Job.State.FAILED
+                and not has_server_copy(job.id, job)
+                and AgentIncident.objects.filter(
+                    equipment_id=job.equipment_id,
+                    kind="local_state_lost",
+                    created_at__gte=job.created_at,
+                ).exists()
+            ):
+                job.state = Job.State.LOST
+                job.error = (
+                    "Agent 로컬 기록과 서버 사본이 없어 수집 내용이 손실됐습니다."
+                )
+            job.receive_attempt_id = None
+            job.save(update_fields=["state", "error", "receive_attempt_id"])
     cutoff = timezone.now() - timedelta(seconds=settings.JOB_STALE_SECONDS)
     Job.objects.filter(state=Job.State.PROCESSING, progress_at__lt=cutoff).update(
         state=Job.State.RETRYING,
         attempt_id=None,
         error="작업 진행이 중단되어 재시도합니다.",
     )
+    for job in Job.objects.filter(state=Job.State.FAILED, kind="content").iterator():
+        if (settings.DATA_ROOT / "incoming" / str(job.id)).is_file():
+            continue
+        file_state = EquipmentFile.objects.filter(
+            equipment_id=job.equipment_id, relative_path=job.relative_path
+        ).first()
+        if job.sequence <= (file_state.last_sequence if file_state else 0):
+            continue
+        try:
+            if find_verified_version(job):
+                Job.objects.filter(pk=job.id, state=Job.State.FAILED).update(
+                    state=Job.State.READY, error=""
+                )
+        except OSError:
+            logger.warning(
+                "서버 버전 파일을 확인하지 못했습니다: %s", job.id, exc_info=True
+            )
     for job_id in (
         Job.objects.filter(state__in=(Job.State.READY, Job.State.RETRYING))
         .values_list("id", flat=True)
         .iterator()
     ):
         store_job.delay(str(job_id))
+
+
+@shared_task
+def cleanup_abandoned_receive_files():
+    """현재 수신이 사용하지 않는 오래된 시도 파일을 정리한다."""
+    root = settings.DATA_ROOT / "incoming" / "receiving"
+    if not root.is_dir() or root.is_symlink():
+        return
+    cutoff = time.time() - settings.ATTEMPT_CLEANUP_MIN_AGE_SECONDS
+    for job_dir in root.iterdir():
+        try:
+            job_id = UUID(job_dir.name)
+            if (
+                str(job_id) != job_dir.name
+                or job_dir.is_symlink()
+                or not job_dir.is_dir()
+            ):
+                continue
+            for path in job_dir.iterdir():
+                try:
+                    attempt_id = UUID(path.name)
+                    if (
+                        str(attempt_id) != path.name
+                        or path.is_symlink()
+                        or not path.is_file()
+                    ):
+                        continue
+                    if path.stat().st_mtime > cutoff:
+                        continue
+                    with transaction.atomic():
+                        job = Job.objects.select_for_update().filter(pk=job_id).first()
+                        if job is not None and (
+                            job.state == Job.State.RECEIVING
+                            and job.receive_attempt_id == attempt_id
+                        ):
+                            continue
+                        if FileVersion.objects.filter(stored_path=str(path)).exists():
+                            continue
+                        path.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    logger.warning(
+                        "수신 시도 파일 정리에 실패했습니다: %s", path, exc_info=True
+                    )
+            _remove_empty_job_dir(job_dir, job_id, cutoff)
+        except (OSError, ValueError):
+            logger.warning(
+                "수신 시도 경로를 확인하지 못했습니다: %s", job_dir, exc_info=True
+            )
 
 
 @shared_task
@@ -208,10 +407,19 @@ def cleanup_completed_incoming_files():
             continue
 
         try:
-            if not path.is_file() or path.stat().st_mtime > cutoff:
+            if (
+                str(job_id) != path.name
+                or path.is_symlink()
+                or not path.is_file()
+                or path.stat().st_mtime > cutoff
+            ):
                 continue
-            if Job.objects.filter(pk=job_id, state=Job.State.COMPLETE).exists():
-                path.unlink(missing_ok=True)
+            with transaction.atomic():
+                job = Job.objects.select_for_update().filter(pk=job_id).first()
+                if (
+                    job is None or job.state == Job.State.COMPLETE
+                ) and not FileVersion.objects.filter(stored_path=str(path)).exists():
+                    path.unlink(missing_ok=True)
         except OSError:
             logger.warning(
                 "완료된 작업의 임시 파일을 정리하지 못했습니다. 작업 ID: %s",
@@ -253,10 +461,9 @@ def cleanup_abandoned_attempt_files():
                     # Worker의 권한 확인·버전 기록과 같은 작업 행으로 직렬화한다.
                     with transaction.atomic():
                         job = Job.objects.select_for_update().filter(pk=job_id).first()
-                        if job is None:
-                            continue
                         if (
-                            job.state == Job.State.PROCESSING
+                            job is not None
+                            and job.state == Job.State.PROCESSING
                             and job.attempt_id == attempt_id
                         ):
                             continue
@@ -273,6 +480,7 @@ def cleanup_abandoned_attempt_files():
                         attempt_file,
                         exc_info=True,
                     )
+            _remove_empty_job_dir(job_dir, job_id, cutoff)
         except ValueError:
             continue
         except OSError:

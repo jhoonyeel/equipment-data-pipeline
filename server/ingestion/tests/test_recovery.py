@@ -1,6 +1,7 @@
 import hashlib
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, current_thread
@@ -21,6 +22,7 @@ from kombu.exceptions import OperationalError
 
 from ..models import EquipmentFile, FileEvent, FileVersion, Job, SkippedSequence
 from ..tasks import (
+    cleanup_abandoned_receive_files,
     recover_pending_jobs,
     store_job,
 )
@@ -157,6 +159,168 @@ class ConcurrentVersionDeduplicationTests(TransactionTestCase):
 
 
 class OrderedRecoveryTests(TestCase):
+    def test_receive_cleanup_preserves_active_and_unknown_jobs(self):
+        """진행 중인 수신은 보호하고 오래된 이전·기록 없는 시도를 정리한다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(
+                DATA_ROOT=Path(directory), ATTEMPT_CLEANUP_MIN_AGE_SECONDS=0
+            ),
+        ):
+            current_attempt = uuid.uuid4()
+            job = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="cleanup.csv",
+                sequence=1,
+                sha256=hashlib.sha256(b"B").hexdigest(),
+                state=Job.State.RECEIVING,
+                receive_attempt_id=current_attempt,
+                receive_progress_at=timezone.now(),
+            )
+            job_dir = Path(directory) / "incoming" / "receiving" / str(job.id)
+            job_dir.mkdir(parents=True)
+            active = job_dir / str(current_attempt)
+            old = job_dir / str(uuid.uuid4())
+            active.write_bytes(b"active")
+            old.write_bytes(b"old")
+            unknown_dir = job_dir.parent / str(uuid.uuid4())
+            unknown_dir.mkdir()
+            unknown = unknown_dir / str(uuid.uuid4())
+            unknown.write_bytes(b"unknown")
+            cleanup_abandoned_receive_files.run()
+            self.assertTrue(active.exists())
+            self.assertFalse(old.exists())
+            self.assertFalse(unknown.exists())
+
+    def test_stale_receiving_with_published_file_recovers_after_db_failure(self):
+        """파일 이동 후 DB 기록이 실패해도 해시가 맞으면 다시 큐에 넣는다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            job = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="received.csv",
+                sequence=1,
+                sha256=hashlib.sha256(b"B").hexdigest(),
+                state=Job.State.RECEIVING,
+                receive_attempt_id=uuid.uuid4(),
+                receive_progress_at=timezone.now() - timedelta(seconds=901),
+            )
+            incoming = Path(directory) / "incoming" / str(job.id)
+            incoming.parent.mkdir()
+            incoming.write_bytes(b"B")
+            with patch.object(store_job, "delay") as enqueue:
+                recover_pending_jobs.run()
+            job.refresh_from_db()
+            self.assertEqual(job.state, Job.State.READY)
+            enqueue.assert_called_once_with(str(job.id))
+            self.assertEqual(incoming.read_bytes(), b"B")
+
+    def test_stale_receiving_can_be_retransmitted(self):
+        """수신이 정체되면 동일 작업의 사본을 다시 받을 수 있다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            job = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="stalled.csv",
+                sequence=1,
+                sha256=hashlib.sha256(b"B").hexdigest(),
+                state=Job.State.RECEIVING,
+                receive_attempt_id=uuid.uuid4(),
+                receive_progress_at=timezone.now() - timedelta(seconds=901),
+            )
+            with patch.object(store_job, "delay"):
+                recover_pending_jobs.run()
+            job.refresh_from_db()
+            self.assertEqual(job.state, Job.State.FAILED)
+            with patch.object(store_job, "delay"):
+                response = self.client.post(
+                    "/api/jobs/",
+                    {"file": SimpleUploadedFile("snapshot", b"B")},
+                    HTTP_HOST="localhost",
+                    HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                    HTTP_X_JOB_ID=str(job.id),
+                    HTTP_X_EQUIPMENT_ID="eqA",
+                    HTTP_X_RELATIVE_PATH="stalled.csv",
+                    HTTP_X_SEQUENCE="1",
+                    HTTP_X_SHA256=job.sha256,
+                )
+            self.assertEqual(response.status_code, 202)
+            job.refresh_from_db()
+            self.assertEqual(job.state, Job.State.READY)
+            self.assertEqual(
+                (Path(directory) / "incoming" / str(job.id)).read_bytes(), b"B"
+            )
+
+    def test_active_receiving_does_not_expire(self):
+        """진행 중인 수신은 오래된 작업 생성 시각만으로 회수하지 않는다."""
+        job = Job.objects.create(
+            equipment_id="eqA",
+            relative_path="active.csv",
+            sequence=1,
+            sha256=hashlib.sha256(b"B").hexdigest(),
+            state=Job.State.RECEIVING,
+            receive_attempt_id=uuid.uuid4(),
+            receive_progress_at=timezone.now(),
+        )
+        with patch.object(store_job, "delay"):
+            recover_pending_jobs.run()
+        job.refresh_from_db()
+        self.assertEqual(job.state, Job.State.RECEIVING)
+
+    def test_legacy_receiving_without_progress_is_recovered_after_timeout(self):
+        """이전 버전의 수신 작업도 생성 시각을 기준으로 복구한다."""
+        job = Job.objects.create(
+            equipment_id="eqA",
+            relative_path="legacy.csv",
+            sequence=1,
+            sha256=hashlib.sha256(b"B").hexdigest(),
+            state=Job.State.RECEIVING,
+        )
+        Job.objects.filter(pk=job.pk).update(
+            created_at=timezone.now() - timedelta(seconds=901)
+        )
+        with patch.object(store_job, "delay"):
+            recover_pending_jobs.run()
+        job.refresh_from_db()
+        self.assertEqual(job.state, Job.State.FAILED)
+
+    def test_expired_upload_cannot_publish(self):
+        """늦게 끝난 이전 수신은 처리 준비 상태나 파일을 변경하지 못한다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            job_id = uuid.uuid4()
+
+            def revoke(handler, file_size):
+                Job.objects.filter(pk=job_id).update(
+                    state=Job.State.FAILED, receive_attempt_id=None
+                )
+
+            with patch(
+                "ingestion.views.ReceiveProgressHandler.file_complete",
+                autospec=True,
+                side_effect=revoke,
+            ):
+                response = self.client.post(
+                    "/api/jobs/",
+                    {"file": SimpleUploadedFile("snapshot", b"old")},
+                    HTTP_HOST="localhost",
+                    HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                    HTTP_X_JOB_ID=str(job_id),
+                    HTTP_X_EQUIPMENT_ID="eqA",
+                    HTTP_X_RELATIVE_PATH="late.csv",
+                    HTTP_X_SEQUENCE="1",
+                    HTTP_X_SHA256=hashlib.sha256(b"old").hexdigest(),
+                )
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(Job.objects.get(pk=job_id).state, Job.State.FAILED)
+            self.assertFalse((Path(directory) / "incoming" / str(job_id)).exists())
+
     def test_failed_missing_file_accepts_same_job_again(self):
         """서버 수신 파일이 없으면 Agent가 같은 ID의 사본을 다시 보낸다."""
         with (

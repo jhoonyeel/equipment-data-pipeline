@@ -26,6 +26,7 @@ JOB_RECOVERY_INTERVAL_SECONDS = int(
     os.environ.get("JOB_RECOVERY_INTERVAL_SECONDS", "30")
 )
 JOB_STALE_SECONDS = int(os.environ.get("JOB_STALE_SECONDS", "300"))
+RECEIVE_TIMEOUT_SECONDS = int(os.environ.get("RECEIVE_TIMEOUT_SECONDS", "900"))
 JOB_PROGRESS_INTERVAL_SECONDS = int(
     os.environ.get("JOB_PROGRESS_INTERVAL_SECONDS", "5")
 )
@@ -55,6 +56,10 @@ CELERY_BEAT_SCHEDULE = {
     },
     "cleanup-abandoned-attempt-files": {
         "task": "ingestion.tasks.cleanup_abandoned_attempt_files",
+        "schedule": ATTEMPT_CLEANUP_INTERVAL_SECONDS,
+    },
+    "cleanup-abandoned-receive-files": {
+        "task": "ingestion.tasks.cleanup_abandoned_receive_files",
         "schedule": ATTEMPT_CLEANUP_INTERVAL_SECONDS,
     },
 }
