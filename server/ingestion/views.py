@@ -32,6 +32,14 @@ from .recovery_files import has_server_copy
 from .tasks import store_job
 
 logger = logging.getLogger(__name__)
+MAX_DATABASE_ID = 9223372036854775807
+
+
+def parse_uuid(value):
+    """JSON 요청의 식별자는 UUID 문자열만 허용한다."""
+    if not isinstance(value, str):
+        raise TypeError("UUID는 문자열이어야 합니다.")
+    return UUID(value)
 
 
 def operator_authorized(request):
@@ -141,9 +149,9 @@ def rollback(request, file_id):
             or type(data.get("version_id")) is not int
         ):
             raise ValueError("롤백 요청 ID 또는 버전 형식이 올바르지 않습니다.")
-        request_id = UUID(data["request_id"])
+        request_id = parse_uuid(data["request_id"])
         version_id = data["version_id"]
-        if version_id < 1:
+        if not 1 <= version_id <= MAX_DATABASE_ID:
             raise ValueError("버전 번호가 올바르지 않습니다.")
     except (KeyError, TypeError, ValueError):
         return JsonResponse({"error": "롤백 정보가 올바르지 않습니다."}, status=400)
@@ -212,6 +220,8 @@ def rollback(request, file_id):
 
 def agent_payload(request):
     data = json.loads(request.body)
+    if not isinstance(data, dict):
+        raise TypeError("JSON 객체가 필요합니다.")
     equipment = data["equipment"]
     relative = data["path"]
     path = PurePosixPath(relative)
@@ -234,10 +244,14 @@ def submit_deletion(request):
         return JsonResponse({"error": "Agent 인증에 실패했습니다."}, status=401)
     try:
         data = agent_payload(request)
-        job_id = UUID(data["id"])
-        sequence = int(data["sequence"])
+        job_id = parse_uuid(data["id"])
+        sequence = data["sequence"]
         kind = data.get("kind", "delete")
-        if sequence < 1 or kind not in ("delete", "create_missing"):
+        if (
+            type(sequence) is not int
+            or not 1 <= sequence <= MAX_DATABASE_ID
+            or kind not in ("delete", "create_missing")
+        ):
             raise ValueError("순서 번호가 올바르지 않습니다.")
     except (KeyError, TypeError, ValueError):
         return JsonResponse({"error": "작업 정보가 올바르지 않습니다."}, status=400)
@@ -294,10 +308,10 @@ def submit_incident(request):
         return JsonResponse({"error": "Agent 인증에 실패했습니다."}, status=401)
     try:
         data = agent_payload(request)
-        incident_id = UUID(data["id"])
+        incident_id = parse_uuid(data["id"])
         kind = data["kind"]
         detail = data["detail"]
-        job_id = UUID(data["job_id"]) if data.get("job_id") else None
+        job_id = parse_uuid(data["job_id"]) if data.get("job_id") is not None else None
         if (
             kind not in ("capture_failure", "snapshot_removed", "local_state_lost")
             or not isinstance(detail, str)

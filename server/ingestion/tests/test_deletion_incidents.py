@@ -22,6 +22,54 @@ class DeletionAndIncidentTests(TestCase):
             HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
         )
 
+    def test_invalid_event_identifiers_do_not_create_work(self):
+        body = {
+            "id": str(uuid.uuid4()),
+            "equipment": "eqA",
+            "path": "x.csv",
+            "sequence": 1,
+            "kind": "delete",
+        }
+        for endpoint in ("/api/deletions/", "/api/file-events/"):
+            for invalid in (123, None, True, [], {}, "bad-uuid"):
+                with (
+                    self.subTest(endpoint=endpoint, invalid_id=invalid),
+                    patch.object(store_job, "delay") as enqueue,
+                ):
+                    response = self.post_json(endpoint, {**body, "id": invalid})
+                    self.assertEqual(response.status_code, 400)
+                    enqueue.assert_not_called()
+            for invalid_sequence in (True, 1.5, "1", None, 2**63):
+                with self.subTest(endpoint=endpoint, sequence=invalid_sequence):
+                    response = self.post_json(
+                        endpoint, {**body, "sequence": invalid_sequence}
+                    )
+                    self.assertEqual(response.status_code, 400)
+            self.assertEqual(self.post_json(endpoint, []).status_code, 400)
+        self.assertFalse(Job.objects.exists())
+        self.assertFalse(EquipmentFile.objects.exists())
+        self.assertFalse(FileEvent.objects.exists())
+
+    def test_invalid_incident_identifiers_do_not_create_records(self):
+        body = {
+            "id": str(uuid.uuid4()),
+            "equipment": "eqA",
+            "path": "x.csv",
+            "kind": "snapshot_removed",
+            "detail": "removed",
+            "job_id": str(uuid.uuid4()),
+        }
+        for field in ("id", "job_id"):
+            for invalid in (123, True, [], {}, "bad-uuid"):
+                with self.subTest(field=field, value=invalid):
+                    response = self.post_json(
+                        "/api/incidents/", {**body, field: invalid}
+                    )
+                    self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.post_json("/api/incidents/", []).status_code, 400)
+        self.assertFalse(AgentIncident.objects.exists())
+        self.assertFalse(Job.objects.exists())
+
     def test_deletion_waits_for_previous_content_and_preserves_version(self):
         with (
             TemporaryDirectory() as directory,

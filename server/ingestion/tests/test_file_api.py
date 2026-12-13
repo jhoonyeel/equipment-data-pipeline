@@ -234,7 +234,7 @@ class FileApiTests(TestCase):
                     **self.operator,
                 )
                 self.assertEqual(response.status_code, 400)
-        for invalid_version in (True, 1.5, "1", None, [], {}):
+        for invalid_version in (True, 1.5, "1", None, [], {}, 2**63):
             with self.subTest(version_id=invalid_version):
                 response = self.client.post(
                     f"/api/files/{item.id}/rollbacks/",
