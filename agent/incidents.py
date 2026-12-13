@@ -55,7 +55,7 @@ def report_pending_incidents(state_dir, equipment, server, key):
                 continue
             response = requests.post(
                 f"{server}/api/incidents/",
-                headers={"X-Agent-Key": key},
+                headers={"X-Agent-Key": key, "X-Equipment-Id": equipment},
                 json={
                     "id": incident_id,
                     "equipment": equip,

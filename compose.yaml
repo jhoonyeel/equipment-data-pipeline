@@ -38,7 +38,8 @@ services:
     build: ./server
     command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8000"
     environment: &app_environment
-      AGENT_API_KEY: ${AGENT_API_KEY:-local-agent-key}
+      AGENT_CREDENTIALS: ${AGENT_CREDENTIALS:-}
+      AGENT_DEMO_KEY: ${AGENT_DEMO_KEY:-local-agent-key}
       OPERATOR_API_KEY: ${OPERATOR_API_KEY:-local-operator-key}
       POSTGRES_PASSWORD: equipment
       CELERY_BROKER_URL: redis://:local-redis-password@redis:6379/0

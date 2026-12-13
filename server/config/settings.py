@@ -63,6 +63,18 @@ CELERY_BEAT_SCHEDULE = {
         "schedule": ATTEMPT_CLEANUP_INTERVAL_SECONDS,
     },
 }
-AGENT_API_KEY = os.environ.get("AGENT_API_KEY", "local-agent-key")
+# 장비별 키를 JSON 객체로 지정한다. 설정이 없으면 Agent 요청을 모두 거부한다.
+import json
+
+_agent_credentials = os.environ.get("AGENT_CREDENTIALS")
+_demo_key = os.environ.get("AGENT_DEMO_KEY")
+AGENT_CREDENTIALS = json.loads(_agent_credentials) if _agent_credentials else (
+    {"eqA": _demo_key} if _demo_key else {}
+)
+if (not isinstance(AGENT_CREDENTIALS, dict)
+        or any(not isinstance(k, str) or not isinstance(v, str) or not v
+               for k, v in AGENT_CREDENTIALS.items())
+        or len(set(AGENT_CREDENTIALS.values())) != len(AGENT_CREDENTIALS)):
+    raise ValueError("AGENT_CREDENTIALS에는 장비별로 서로 다른 키가 필요합니다.")
 OPERATOR_API_KEY = os.environ.get("OPERATOR_API_KEY", "local-operator-key")
 DATA_ROOT = Path(os.environ.get("DATA_ROOT", "/data"))

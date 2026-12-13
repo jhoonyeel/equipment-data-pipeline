@@ -253,3 +253,22 @@ class WatchProgressTests(unittest.TestCase):
                         self.assertTrue((state / f"job{number}").exists())
                 finally:
                     watcher.stop()
+
+class AgentAuthenticationFailureTests(unittest.TestCase):
+    def test_authentication_failure_keeps_snapshot_and_does_not_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / "job").write_bytes(b"data")
+            with sqlite3.connect(state / "state.sqlite3") as db:
+                db.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, equipment TEXT, path TEXT, sequence INTEGER, sha256 TEXT)")
+                db.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, ?)", ("job", "eqA", "a.csv", 1, "hash"))
+            response = requests.Response()
+            response.status_code = 401
+            with patch("agent.requests.get", return_value=response) as get, patch("agent.requests.post") as post:
+                with self.assertRaises(requests.HTTPError):
+                    send_once("job", state, "http://server", "key", 1)
+            self.assertEqual(get.call_count, 1)
+            post.assert_not_called()
+            self.assertEqual((state / "job").read_bytes(), b"data")
+            with sqlite3.connect(state / "state.sqlite3") as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 1)

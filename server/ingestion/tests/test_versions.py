@@ -17,6 +17,7 @@ from ..tasks import (
 )
 
 
+@override_settings(AGENT_CREDENTIALS={"eqA": "test-agent-eqA"})
 class ProcessingConstraintTests(TestCase):
     def test_processing_requires_attempt_and_progress(self):
         """처리 중인 작업은 시도 ID와 진행 시각이 모두 필요하다."""
@@ -51,6 +52,7 @@ class ProcessingConstraintTests(TestCase):
         self.assertEqual(job.state, Job.State.PROCESSING)
 
 
+@override_settings(AGENT_CREDENTIALS={"eqA": "test-agent-eqA"})
 class VersionDeduplicationTests(TestCase):
     def test_recreated_content_does_not_reuse_corrupted_version(self):
         """삭제 후 동일 내용이 와도 실제 내용이 손상된 버전은 활성화하지 않는다."""
@@ -206,7 +208,8 @@ class VersionDeduplicationTests(TestCase):
             response = self.client.get(
                 f"/api/jobs/{jobs[2].id}/",
                 HTTP_HOST="localhost",
-                HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                HTTP_X_AGENT_KEY="test-agent-eqA",
+                HTTP_X_EQUIPMENT_ID="eqA",
             )
             self.assertEqual(response.json()["version_id"], jobs[0].resolved_version_id)
 
@@ -263,6 +266,7 @@ class VersionDeduplicationTests(TestCase):
             self.assertTrue(Path(jobs[1].resolved_version.stored_path).is_file())
 
 
+@override_settings(AGENT_CREDENTIALS={"eqA": "test-agent-eqA"})
 class MissingIncomingVersionRecoveryTests(TestCase):
     def test_matching_verified_version_resolves_missing_incoming_in_order(self):
         with (
@@ -427,7 +431,8 @@ class MissingIncomingVersionRecoveryTests(TestCase):
             response = self.client.get(
                 f"/api/jobs/{new.id}/",
                 HTTP_HOST="localhost",
-                HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                HTTP_X_AGENT_KEY="test-agent-eqA",
+                HTTP_X_EQUIPMENT_ID="eqA",
             )
             self.assertTrue(response.json()["server_recovery"])
             self.assertFalse(response.json()["retransmit"])
@@ -442,7 +447,8 @@ class MissingIncomingVersionRecoveryTests(TestCase):
                 f"/api/jobs/{successor.id}/skip-missing/",
                 {"sequence": 2},
                 HTTP_HOST="localhost",
-                HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                HTTP_X_AGENT_KEY="test-agent-eqA",
+                HTTP_X_EQUIPMENT_ID="eqA",
             )
             self.assertEqual(skip.json()["state"], "waiting")
             with patch.object(store_job, "delay") as enqueue:

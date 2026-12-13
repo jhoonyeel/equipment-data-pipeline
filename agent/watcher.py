@@ -3,6 +3,8 @@
 import errno
 import hashlib
 import logging
+
+import requests
 import os
 import queue
 import sqlite3
@@ -418,6 +420,11 @@ class CollectionWatcher:
                 report_pending_incidents(
                     self.state_dir, self.equipment, self.server, self.key
                 )
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code in (401, 403):
+                    logger.error("Agent 인증 실패로 오류 기록 전송을 중단합니다. 기록은 보존됩니다.")
+                    return
+                logger.warning("Agent 오류 기록 전달을 재시도합니다.", exc_info=True)
             except Exception:
                 logger.warning("Agent 오류 기록 전달을 재시도합니다.", exc_info=True)
             self.stopping.wait(max(1, self.interval))

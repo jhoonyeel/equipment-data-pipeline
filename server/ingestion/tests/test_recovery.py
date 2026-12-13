@@ -28,6 +28,7 @@ from ..tasks import (
 )
 
 
+@override_settings(AGENT_CREDENTIALS={"eqA": "test-agent-eqA"})
 class ConcurrentVersionDeduplicationTests(TransactionTestCase):
     @skipUnlessDBFeature("has_select_for_update")
     def test_stale_attempt_cannot_publish_after_recovery(self):
@@ -158,6 +159,7 @@ class ConcurrentVersionDeduplicationTests(TransactionTestCase):
             self.assertEqual(jobs[0].resolved_version_id, jobs[1].resolved_version_id)
 
 
+@override_settings(AGENT_CREDENTIALS={"eqA": "test-agent-eqA"})
 class OrderedRecoveryTests(TestCase):
     def test_receive_cleanup_preserves_active_and_unknown_jobs(self):
         """진행 중인 수신은 보호하고 오래된 이전·기록 없는 시도를 정리한다."""
@@ -241,7 +243,7 @@ class OrderedRecoveryTests(TestCase):
                     "/api/jobs/",
                     {"file": SimpleUploadedFile("snapshot", b"B")},
                     HTTP_HOST="localhost",
-                    HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                    HTTP_X_AGENT_KEY="test-agent-eqA",
                     HTTP_X_JOB_ID=str(job.id),
                     HTTP_X_EQUIPMENT_ID="eqA",
                     HTTP_X_RELATIVE_PATH="stalled.csv",
@@ -310,7 +312,7 @@ class OrderedRecoveryTests(TestCase):
                     "/api/jobs/",
                     {"file": SimpleUploadedFile("snapshot", b"old")},
                     HTTP_HOST="localhost",
-                    HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                    HTTP_X_AGENT_KEY="test-agent-eqA",
                     HTTP_X_JOB_ID=str(job_id),
                     HTTP_X_EQUIPMENT_ID="eqA",
                     HTTP_X_RELATIVE_PATH="late.csv",
@@ -336,7 +338,7 @@ class OrderedRecoveryTests(TestCase):
             )
             headers = {
                 "HTTP_HOST": "localhost",
-                "HTTP_X_AGENT_KEY": settings.AGENT_API_KEY,
+                "HTTP_X_AGENT_KEY": "test-agent-eqA",
                 "HTTP_X_JOB_ID": str(job.id),
                 "HTTP_X_EQUIPMENT_ID": "eqA",
                 "HTTP_X_RELATIVE_PATH": "retry.csv",
@@ -380,7 +382,8 @@ class OrderedRecoveryTests(TestCase):
             url = f"/api/jobs/{successor.id}/"
             headers = {
                 "HTTP_HOST": "localhost",
-                "HTTP_X_AGENT_KEY": settings.AGENT_API_KEY,
+                "HTTP_X_AGENT_KEY": "test-agent-eqA",
+                "HTTP_X_EQUIPMENT_ID": "eqA",
             }
             self.assertEqual(
                 self.client.get(url, **headers).json()["missing_sequence"], 1
@@ -400,7 +403,7 @@ class OrderedRecoveryTests(TestCase):
                 "/api/jobs/",
                 {"file": SimpleUploadedFile("snapshot", b"B")},
                 HTTP_HOST="localhost",
-                HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                HTTP_X_AGENT_KEY="test-agent-eqA",
                 HTTP_X_JOB_ID=str(uuid.uuid4()),
                 HTTP_X_EQUIPMENT_ID="eqA",
                 HTTP_X_RELATIVE_PATH="missing.csv",
@@ -436,7 +439,8 @@ class OrderedRecoveryTests(TestCase):
                 f"/api/jobs/{successor.id}/skip-missing/",
                 {"sequence": 1},
                 HTTP_HOST="localhost",
-                HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                HTTP_X_AGENT_KEY="test-agent-eqA",
+                HTTP_X_EQUIPMENT_ID="eqA",
             )
             self.assertEqual(response.json()["state"], "waiting")
             previous.refresh_from_db()
@@ -541,7 +545,7 @@ class OrderedRecoveryTests(TestCase):
                     "/api/jobs/",
                     {"file": SimpleUploadedFile("snapshot", b"data")},
                     HTTP_HOST="localhost",
-                    HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                    HTTP_X_AGENT_KEY="test-agent-eqA",
                     HTTP_X_JOB_ID=str(job_id),
                     HTTP_X_EQUIPMENT_ID="eqA",
                     HTTP_X_RELATIVE_PATH="broker.csv",

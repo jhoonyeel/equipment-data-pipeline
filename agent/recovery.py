@@ -86,7 +86,7 @@ def recover_local_state(
         return True
     marker_data = json.loads(marker.read_text(encoding="utf-8"))
     incident_id = marker_data["id"]
-    headers = {"X-Agent-Key": key}
+    headers = {"X-Agent-Key": key, "X-Equipment-Id": equipment}
     while not (stop_event and stop_event.is_set()):
         try:
             response = requests.get(
