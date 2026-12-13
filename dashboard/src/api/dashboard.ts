@@ -49,11 +49,14 @@ export const dashboardApi = {
     version: number,
     requestId: string,
     expectedActiveVersionId: number | null,
+    expectedStateToken: string | null,
   ) => {
     const payload: RollbackRequestDto = {
       request_id: requestId,
       version_id: version,
       expected_active_version_id: expectedActiveVersionId,
+      expected_state_token: expectedStateToken,
+      confirm_only: expectedStateToken === null,
     };
     const data = await request<RollbackResponseDto>(`/files/${id}/rollbacks/`, {
       method: 'POST',

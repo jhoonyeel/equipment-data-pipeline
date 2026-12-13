@@ -12,7 +12,7 @@ from uuid import UUID
 from django.conf import settings
 from django.core.files.uploadhandler import FileUploadHandler, StopUpload
 from django.db import transaction
-from django.db.models import Max, OuterRef, Subquery
+from django.db.models import Count, Max, OuterRef, Subquery
 from django.http import FileResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -85,7 +85,7 @@ def _files_with_source_state():
         job__sequence__lte=OuterRef("last_sequence"),
         kind__in=("created", "modified", "deleted"),
     ).order_by("-job__sequence", "-created_at").values("kind")[:1]
-    return EquipmentFile.objects.annotate(source_event=Subquery(last_event))
+    return EquipmentFile.objects.annotate(source_event=Subquery(last_event), rollback_count=Count("rollbackevent"))
 
 
 def _file_payload(item):
@@ -95,6 +95,7 @@ def _file_payload(item):
         "path": item.relative_path,
         "active_version_id": item.active_version_id,
         "last_sequence": item.last_sequence,
+        "state_token": f"{item.last_sequence}:{item.rollback_count}",
         "source_state": (
             "deleted" if item.source_event == "deleted"
             else "present" if item.source_event in ("created", "modified")
@@ -192,12 +193,17 @@ def rollback(request, file_id):
         expected = data.get("expected_active_version_id")
         if expected is not None and (type(expected) is not int or not 1 <= expected <= MAX_DATABASE_ID):
             raise ValueError("활성 버전 번호가 올바르지 않습니다.")
+        token = data.get("expected_state_token")
+        if token is not None and (not isinstance(token, str) or not re.fullmatch(r"[0-9]+:[0-9]+", token) or len(token) > 42):
+            raise ValueError("파일 상태 표식이 올바르지 않습니다.")
+        if type(data.get("confirm_only", False)) is not bool:
+            raise ValueError("요청 확인 방식이 올바르지 않습니다.")
     except (KeyError, TypeError, ValueError):
         return JsonResponse({"error": "롤백 정보가 올바르지 않습니다."}, status=400)
     with transaction.atomic():
         item = EquipmentFile.objects.select_for_update().filter(pk=file_id).first()
         if not item:
-            return JsonResponse({"error": "파일을 찾을 수 없습니다."}, status=404)
+            return JsonResponse({"error": "파일을 찾을 수 없습니다.", "code": "rollback_rejected"}, status=404)
         existing = RollbackEvent.objects.filter(pk=request_id).first()
         if existing:
             if (existing.equipment_file_id, existing.version_id) != (
@@ -205,7 +211,7 @@ def rollback(request, file_id):
                 version_id,
             ):
                 return JsonResponse(
-                    {"error": "같은 요청 ID의 롤백 정보가 다릅니다."}, status=409
+                    {"error": "같은 요청 ID의 롤백 정보가 다릅니다.", "code": "rollback_rejected"}, status=409
                 )
             return JsonResponse(
                 {
@@ -214,12 +220,15 @@ def rollback(request, file_id):
                     "active_version_id": item.active_version_id,
                 }
             )
-        if "expected_active_version_id" in data and item.active_version_id != expected:
+        if data.get("confirm_only", False):
+            return JsonResponse({"error": "이전에 처리된 롤백을 찾지 못했습니다.", "code": "rollback_rejected"}, status=409)
+        current_token = f"{item.last_sequence}:{RollbackEvent.objects.filter(equipment_file=item).count()}"
+        if ("expected_active_version_id" in data and item.active_version_id != expected) or (token is not None and token != current_token):
             return JsonResponse({"error": "활성 버전이 변경되었습니다.", "code": "active_version_changed"}, status=409)
         version = _versions(item).filter(pk=version_id).first()
         if not version:
             return JsonResponse(
-                {"error": "해당 파일의 버전을 찾을 수 없습니다."}, status=404
+                {"error": "해당 파일의 버전을 찾을 수 없습니다.", "code": "rollback_rejected"}, status=404
             )
         try:
             digest = hashlib.sha256()
@@ -230,7 +239,7 @@ def rollback(request, file_id):
                 raise ValueError("파일 해시 불일치")
         except (OSError, ValueError):
             return JsonResponse(
-                {"error": "보존된 버전을 확인할 수 없습니다."}, status=409
+                {"error": "보존된 버전을 확인할 수 없습니다.", "code": "rollback_rejected"}, status=409
             )
         event, created = RollbackEvent.objects.get_or_create(
             id=request_id, defaults={"equipment_file": item, "version": version}
@@ -238,7 +247,7 @@ def rollback(request, file_id):
         if not created:
             if (event.equipment_file_id, event.version_id) != (item.id, version.id):
                 return JsonResponse(
-                    {"error": "같은 요청 ID의 롤백 정보가 다릅니다."}, status=409
+                    {"error": "같은 요청 ID의 롤백 정보가 다릅니다.", "code": "rollback_rejected"}, status=409
                 )
             return JsonResponse(
                 {

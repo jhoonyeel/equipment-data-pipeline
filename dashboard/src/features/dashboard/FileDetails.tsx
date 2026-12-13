@@ -40,6 +40,7 @@ export function FileDetails({ fileId, selectedEquipment }: FileDetailsProps) {
         request.versionId,
         request.requestId,
         request.expectedActiveVersionId,
+        request.expectedStateToken,
       ),
     onSuccess: (result, request) => {
       try {
@@ -60,7 +61,10 @@ export function FileDetails({ fileId, selectedEquipment }: FileDetailsProps) {
       queryClient.invalidateQueries({ queryKey: queryKeys.files.all });
     },
     onError: (error: Error) => {
-      if (error instanceof ApiError && error.code === 'active_version_changed') {
+      if (
+        error instanceof ApiError &&
+        (error.code === 'active_version_changed' || error.code === 'rollback_rejected')
+      ) {
         try {
           clearPendingRollback(fileId);
           setPendingState({ pending: null, error: null });
@@ -68,7 +72,9 @@ export function FileDetails({ fileId, selectedEquipment }: FileDetailsProps) {
           setPendingState((state) => ({ ...state, error: '요청 기록을 정리하지 못했습니다.' }));
         }
         setNotice(
-          '요청 전 확인한 활성 버전이 바뀌어 롤백하지 않았습니다. 최신 상태를 확인한 뒤 다시 요청하세요.',
+          error.code === 'active_version_changed'
+            ? '요청 전 확인한 활성 버전이 바뀌어 롤백하지 않았습니다. 최신 상태를 확인한 뒤 다시 요청하세요.'
+            : `롤백이 거절됐습니다: ${error.message} 다른 버전을 선택할 수 있습니다.`,
         );
         queryClient.invalidateQueries({ queryKey: queryKeys.file(fileId) });
         queryClient.invalidateQueries({ queryKey: queryKeys.files.all });
@@ -96,6 +102,7 @@ export function FileDetails({ fileId, selectedEquipment }: FileDetailsProps) {
         requestId: crypto.randomUUID(),
         versionId,
         expectedActiveVersionId: detail.data!.file.activeVersionId,
+        expectedStateToken: detail.data!.file.stateToken,
       };
       if (request.versionId !== versionId) {
         setPendingState({ pending: request, error: null });

@@ -10,11 +10,13 @@ describe('미확인 롤백 요청', () => {
       requestId: '11111111-1111-4111-8111-111111111111',
       versionId: 3,
       expectedActiveVersionId: null,
+      expectedStateToken: '0:0',
     };
     const second = {
       requestId: '22222222-2222-4222-8222-222222222222',
       versionId: 4,
       expectedActiveVersionId: 3,
+      expectedStateToken: '4:1',
     };
     savePendingRollback(1, first);
     savePendingRollback(2, second);
@@ -22,6 +24,18 @@ describe('미확인 롤백 요청', () => {
     clearPendingRollback(1);
     expect(readPendingRollback(1)).toBeNull();
     expect(readPendingRollback(2)).toEqual(second);
+  });
+
+  it('이전 형식 요청은 실행 없이 확인할 수 있도록 읽는다', () => {
+    localStorage.setItem(
+      'pending-rollback:1',
+      JSON.stringify({
+        requestId: '11111111-1111-4111-8111-111111111111',
+        versionId: 3,
+        expectedActiveVersionId: null,
+      }),
+    );
+    expect(readPendingRollback(1)?.expectedStateToken).toBeNull();
   });
 
   it('손상된 기록을 새 요청으로 간주하지 않는다', () => {

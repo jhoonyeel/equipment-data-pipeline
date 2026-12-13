@@ -20,6 +20,7 @@ export type FileDto = {
   path: string;
   active_version_id: number | null;
   last_sequence: number;
+  state_token: string;
   source_state: 'present' | 'deleted' | 'unknown';
 };
 
@@ -49,6 +50,8 @@ export type RollbackRequestDto = {
   request_id: string;
   version_id: number;
   expected_active_version_id: number | null;
+  expected_state_token: string | null;
+  confirm_only: boolean;
 };
 export type RollbackResponseDto = {
   request_id: string;

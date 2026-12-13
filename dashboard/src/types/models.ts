@@ -20,6 +20,7 @@ export type FileItem = {
   path: string;
   activeVersionId: number | null;
   lastSequence: number;
+  stateToken: string;
   sourceState: 'present' | 'deleted' | 'unknown';
 };
 

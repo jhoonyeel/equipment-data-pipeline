@@ -124,6 +124,46 @@ class FileApiTests(TestCase):
         self.assertEqual(item.active_version_id, third.resolved_version_id)
         self.assertEqual(RollbackEvent.objects.count(), 1)
 
+    def test_confirm_only_never_executes_unseen_request(self):
+        first = self.capture(1, b"A")
+        second = self.capture(2, b"B")
+        item = EquipmentFile.objects.get(equipment_id="eqA", relative_path="data.csv")
+        payload = {"request_id": str(uuid.uuid4()), "version_id": first.resolved_version_id,
+                   "confirm_only": True}
+        def submit():
+            return self.client.post(f"/api/files/{item.id}/rollbacks/", data=json.dumps(payload),
+                                    content_type="application/json", **self.operator)
+        self.assertEqual(submit().json()["code"], "rollback_rejected")
+        item.refresh_from_db()
+        self.assertEqual(item.active_version_id, second.resolved_version_id)
+        self.assertFalse(RollbackEvent.objects.exists())
+        payload["confirm_only"] = False
+        self.assertEqual(submit().status_code, 201)
+        self.capture(3, b"C")
+        payload["confirm_only"] = True
+        self.assertEqual(submit().status_code, 200)
+        item.refresh_from_db()
+        self.assertNotEqual(item.active_version_id, first.resolved_version_id)
+
+    def test_stale_rollback_rejected_when_active_version_returns_to_same_value(self):
+        first = self.capture(1, b"A")
+        second = self.capture(2, b"B")
+        item = EquipmentFile.objects.get(equipment_id="eqA", relative_path="data.csv")
+        self.assertEqual(self.rollback(item.id, first.resolved_version_id).status_code, 201)
+        before = self.client.get(f"/api/files/{item.id}/", **self.operator).json()["file"]
+        self.assertEqual(self.rollback(item.id, second.resolved_version_id).status_code, 201)
+        self.assertEqual(self.rollback(item.id, first.resolved_version_id).status_code, 201)
+        body = {"request_id": str(uuid.uuid4()), "version_id": second.resolved_version_id,
+                "expected_active_version_id": before["active_version_id"],
+                "expected_state_token": before["state_token"]}
+        response = self.client.post(f"/api/files/{item.id}/rollbacks/", data=json.dumps(body),
+                                    content_type="application/json", **self.operator)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["code"], "active_version_changed")
+        item.refresh_from_db()
+        self.assertEqual(item.active_version_id, first.resolved_version_id)
+        self.assertEqual(RollbackEvent.objects.count(), 3)
+
     def test_short_lived_file_records_creation_and_deletion_without_version(self):
         for sequence, kind in ((1, "create_missing"), (2, "delete")):
             job_id = str(uuid.uuid4())
@@ -245,9 +285,9 @@ class FileApiTests(TestCase):
             self.rollback(item.id, other.resolved_version_id, key).status_code, 409
         )
         Path(first.resolved_version.stored_path).write_bytes(b"corrupt")
-        self.assertEqual(
-            self.rollback(item.id, first.resolved_version_id).status_code, 409
-        )
+        damaged = self.rollback(item.id, first.resolved_version_id)
+        self.assertEqual(damaged.status_code, 409)
+        self.assertEqual(damaged.json()["code"], "rollback_rejected")
         Path(first.resolved_version.stored_path).unlink()
         self.assertEqual(
             self.rollback(item.id, first.resolved_version_id).status_code, 409

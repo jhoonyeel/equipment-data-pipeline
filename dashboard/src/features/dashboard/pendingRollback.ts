@@ -2,6 +2,7 @@ export type PendingRollback = {
   requestId: string;
   versionId: number;
   expectedActiveVersionId: number | null;
+  expectedStateToken: string | null;
 };
 
 const storageKey = (fileId: number) => `pending-rollback:${fileId}`;
@@ -25,7 +26,12 @@ export function readPendingRollback(fileId: number): PendingRollback | null {
     (parsed.expectedActiveVersionId !== null &&
       (typeof parsed.expectedActiveVersionId !== 'number' ||
         !Number.isSafeInteger(parsed.expectedActiveVersionId) ||
-        parsed.expectedActiveVersionId < 1))
+        parsed.expectedActiveVersionId < 1)) ||
+    ('expectedStateToken' in parsed &&
+      parsed.expectedStateToken !== null &&
+      (typeof parsed.expectedStateToken !== 'string' ||
+        !/^\d+:\d+$/.test(parsed.expectedStateToken) ||
+        parsed.expectedStateToken.length > 42))
   ) {
     throw new Error('이전 롤백 요청 정보를 확인할 수 없습니다.');
   }
@@ -33,6 +39,10 @@ export function readPendingRollback(fileId: number): PendingRollback | null {
     requestId: parsed.requestId,
     versionId: parsed.versionId,
     expectedActiveVersionId: parsed.expectedActiveVersionId,
+    expectedStateToken:
+      'expectedStateToken' in parsed && typeof parsed.expectedStateToken === 'string'
+        ? parsed.expectedStateToken
+        : null,
   };
 }
 

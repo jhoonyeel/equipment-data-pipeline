@@ -22,6 +22,7 @@ describe('대시보드 쿼리', () => {
             path: url,
             active_version_id: null,
             last_sequence: 0,
+            state_token: '0:0',
             source_state: 'unknown',
           },
         ],
@@ -58,14 +59,20 @@ describe('Agent 데이터 대시보드 API 계약', () => {
     );
   });
 
-  it('롤백은 요청 ID와 버전 및 CSRF 토큰을 전송한다', async () => {
+  it('롤백은 요청 ID와 버전 및 파일 상태 표식을 전송한다', async () => {
     const fetcher = vi
       .fn()
       .mockResolvedValue(
         json({ request_id: 'request-1', version_id: 7, active_version_id: 7 }, 201),
       );
     vi.stubGlobal('fetch', fetcher);
-    const result = await dashboardApi.rollback(3, 7, '11111111-1111-4111-8111-111111111111', null);
+    const result = await dashboardApi.rollback(
+      3,
+      7,
+      '11111111-1111-4111-8111-111111111111',
+      null,
+      '0:0',
+    );
     expect(result).toEqual({ requestId: 'request-1', versionId: 7, activeVersionId: 7 });
     const [url, init] = fetcher.mock.calls[0];
     expect(url).toBe('/api/files/3/rollbacks/');
@@ -74,6 +81,8 @@ describe('Agent 데이터 대시보드 API 계약', () => {
       request_id: '11111111-1111-4111-8111-111111111111',
       version_id: 7,
       expected_active_version_id: null,
+      expected_state_token: '0:0',
+      confirm_only: false,
     });
   });
 
@@ -83,7 +92,7 @@ describe('Agent 데이터 대시보드 API 계약', () => {
       vi.fn().mockResolvedValue(json({ error: '보존된 파일을 확인할 수 없습니다.' }, 409)),
     );
     await expect(
-      dashboardApi.rollback(3, 7, '11111111-1111-4111-8111-111111111111', null),
+      dashboardApi.rollback(3, 7, '11111111-1111-4111-8111-111111111111', null, '0:0'),
     ).rejects.toMatchObject({
       status: 409,
       message: '보존된 파일을 확인할 수 없습니다.',
@@ -155,6 +164,7 @@ describe('서버 DTO와 앱 모델 변환', () => {
             path: '실험/sample.csv',
             active_version_id: null,
             last_sequence: 4,
+            state_token: '4:1',
             source_state: 'deleted',
           },
           versions: [
@@ -185,6 +195,7 @@ describe('서버 DTO와 앱 모델 변환', () => {
         path: '실험/sample.csv',
         activeVersionId: null,
         lastSequence: 4,
+        stateToken: '4:1',
         sourceState: 'deleted',
       },
       versions: [{ id: 7, sha256: 'abc', createdAt: '2026-01-01T00:00:00Z', available: false }],

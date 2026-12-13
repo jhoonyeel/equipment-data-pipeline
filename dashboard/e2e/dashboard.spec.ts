@@ -186,8 +186,30 @@ test('Agent가 수집한 파일을 탐색하고 삭제 이력에서 이전 버�
     await expect(page.getByRole('status')).toContainText('활성 버전이 바뀌어 롤백하지 않았습니다');
     expect((await getDetail()).file.active_version_id).toBe(fourthVersion);
     expect(requestIds[4]).toBe(requestIds[3]);
+    // 서버가 미처리를 확정하면 대기 기록을 지우고 다른 버전을 선택할 수 있다.
+    await page.route(
+      rollbackUrl,
+      (route) =>
+        route.fulfill({
+          status: 409,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            code: 'rollback_rejected',
+            error: '보존된 버전을 확인할 수 없습니다.',
+          }),
+        }),
+      { times: 1 },
+    );
+    page.once('dialog', (dialog) => dialog.accept());
+    await version.getByRole('button', { name: '복원' }).click();
+    await expect(page.getByRole('status')).toContainText('롤백이 거절됐습니다');
+    await expect(page.getByText(/이전 롤백 결과를 확인해야 합니다/)).not.toBeVisible();
+    await expect(newestRow.getByRole('button', { name: '복원' })).toBeEnabled();
+    page.once('dialog', (dialog) => dialog.accept());
+    await newestRow.getByRole('button', { name: '복원' }).click();
+    await expect(page.getByRole('status')).toContainText('서버의 활성 버전을 복원했습니다');
     await page.getByRole('button', { name: /변경 이력/ }).click();
-    await expect(page.getByText('롤백', { exact: true })).toHaveCount(2);
+    await expect(page.getByText('롤백', { exact: true })).toHaveCount(3);
     await expect
       .poll(
         async () => {
