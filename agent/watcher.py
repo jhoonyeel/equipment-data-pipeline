@@ -86,7 +86,17 @@ class CollectionWatcher:
     """감지는 계속하면서 경로별 사본 확보와 파일 전송을 분리한다."""
 
     def __init__(
-        self, root, equipment, state_dir, server, key, interval, prepare, send, pending
+        self,
+        root,
+        equipment,
+        state_dir,
+        server,
+        key,
+        interval,
+        prepare,
+        send,
+        pending,
+        recover=None,
     ):
         self.root = root.resolve()
         self.equipment = equipment
@@ -97,12 +107,17 @@ class CollectionWatcher:
         self.prepare = prepare
         self.send = send
         self.pending = pending
+        self.recover = recover
         self.capture_queue = queue.Queue()
         self.send_queue = queue.Queue()
         self.lock = threading.Lock()
         self.queued = set()
         self.processing = set()
         self.dirty = set()
+        self.read_retries = {}
+        self.read_retry_interval = float(
+            os.environ.get("READ_RETRY_INTERVAL_SECONDS", "30")
+        )
         self.stopping = threading.Event()
         self.observer = Observer()
         self.threads = []
@@ -162,14 +177,23 @@ class CollectionWatcher:
                     self.root, relative, self.equipment, self.state_dir
                 )
                 if unchanged:
+                    with self.lock:
+                        self.read_retries.pop(relative, None)
                     return pending_job, False, True
                 job_id = self.prepare(
                     self.root, relative, self.equipment, self.state_dir
                 )
+                with self.lock:
+                    self.read_retries.pop(relative, None)
                 return job_id, True, True
             except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                 if isinstance(exc, FileNotFoundError) or attempt == 2:
                     self._record_failure(relative, exc)
+                    if not isinstance(exc, FileNotFoundError):
+                        with self.lock:
+                            self.read_retries[relative] = (
+                                time.monotonic() + self.read_retry_interval
+                            )
                     return None, False, False
                 if self.stopping.wait(0.2):
                     return None, False, False
@@ -292,6 +316,20 @@ class CollectionWatcher:
                 logger.warning("Agent 오류 기록 전달을 재시도합니다.", exc_info=True)
             self.stopping.wait(max(1, self.interval))
 
+    def _retry_read_worker(self):
+        while not self.stopping.wait(min(1.0, max(0.05, self.read_retry_interval))):
+            now = time.monotonic()
+            with self.lock:
+                ready = [
+                    path
+                    for path, deadline in self.read_retries.items()
+                    if deadline <= now
+                ]
+                for path in ready:
+                    del self.read_retries[path]
+            for relative in ready:
+                self.discover(self.root / relative)
+
     def _reconcile_deleted(self):
         database = self.state_dir / "state.sqlite3"
         with sqlite3.connect(database) as db:
@@ -322,6 +360,17 @@ class CollectionWatcher:
         if not self.root.is_dir():
             raise ValueError("감시할 장비 디렉토리가 존재하지 않습니다.")
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.observer.schedule(_Events(self), str(self.root), recursive=True)
+        self.observer.start()
+        try:
+            if self.recover:
+                self.recover(
+                    self.state_dir, self.equipment, self.server, self.key, self.interval
+                )
+        except BaseException:
+            self.observer.stop()
+            self.observer.join()
+            raise
         with sqlite3.connect(self.state_dir / "state.sqlite3") as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS initial_collection (equipment TEXT PRIMARY KEY, status TEXT, failures INTEGER)"
@@ -330,8 +379,6 @@ class CollectionWatcher:
                 "INSERT INTO initial_collection VALUES (?, 'collecting', 0) ON CONFLICT(equipment) DO UPDATE SET status=excluded.status, failures=excluded.failures",
                 (self.equipment,),
             )
-        self.observer.schedule(_Events(self), str(self.root), recursive=True)
-        self.observer.start()
         try:
             self._reconcile_deleted()
             for target, count in (
@@ -339,6 +386,7 @@ class CollectionWatcher:
                 (self._send_worker, 4),
                 (self._initial_monitor, 1),
                 (self._report_worker, 1),
+                (self._retry_read_worker, 1),
             ):
                 for _ in range(count):
                     thread = threading.Thread(target=target, daemon=True)
@@ -360,6 +408,7 @@ class CollectionWatcher:
                 else:
                     logger.warning("남은 사본이 없습니다: %s", job_id)
                     self._record_missing_snapshot(job_id)
+                    self.send_queue.put(job_id)
             self.discover(self.root, True, initial=True)
             with self.lock:
                 self.initial_scan_done = True
@@ -378,8 +427,19 @@ class CollectionWatcher:
 def watch_directory(
     root, equipment, state_dir, server, key, interval, prepare, send, pending
 ):
+    from recovery import recover_local_state
+
     watcher = CollectionWatcher(
-        root, equipment, state_dir, server, key, interval, prepare, send, pending
+        root,
+        equipment,
+        state_dir,
+        server,
+        key,
+        interval,
+        prepare,
+        send,
+        pending,
+        recover_local_state,
     )
     watcher.start()
     print(f"감시 시작: {root} ({equipment})", flush=True)

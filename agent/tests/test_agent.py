@@ -11,6 +11,59 @@ from agent import main, pending_jobs, send
 
 
 class StatusRecoveryTests(unittest.TestCase):
+    def test_missing_agent_snapshot_waits_for_server_recovery_and_clears_job(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory)
+            with sqlite3.connect(state_dir / "state.sqlite3") as db:
+                db.execute(
+                    "CREATE TABLE jobs (id TEXT, equipment TEXT, path TEXT, sequence INTEGER, sha256 TEXT)"
+                )
+                db.execute(
+                    "INSERT INTO jobs VALUES (?, ?, ?, ?, ?)",
+                    ("job", "eqA", "a.csv", 1, "hash"),
+                )
+            waiting = Mock()
+            waiting.json.return_value = {"state": "failed", "server_recovery": True}
+            done = Mock()
+            done.json.return_value = {"state": "complete"}
+            with (
+                patch("agent.requests.post") as post,
+                patch("agent.requests.get", side_effect=[waiting, done]),
+                patch("agent.time.sleep"),
+            ):
+                send("job", state_dir, "http://server", "key", 0)
+            post.assert_not_called()
+            with sqlite3.connect(state_dir / "state.sqlite3") as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM jobs").fetchone()[0], 0
+                )
+
+    def test_waits_for_server_version_recovery_before_removing_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory)
+            snapshot = state_dir / "job"
+            snapshot.write_bytes(b"data")
+            with sqlite3.connect(state_dir / "state.sqlite3") as db:
+                db.execute(
+                    "CREATE TABLE jobs (id TEXT, equipment TEXT, path TEXT, sequence INTEGER, sha256 TEXT)"
+                )
+                db.execute(
+                    "INSERT INTO jobs VALUES (?, ?, ?, ?, ?)",
+                    ("job", "eqA", "a.csv", 1, "hash"),
+                )
+            waiting = Mock()
+            waiting.json.return_value = {"state": "failed", "server_recovery": True}
+            done = Mock()
+            done.json.return_value = {"state": "complete"}
+            with (
+                patch("agent.requests.post"),
+                patch("agent.requests.get", side_effect=[waiting, done]),
+                patch("agent.time.sleep") as sleep,
+            ):
+                send("job", state_dir, "http://server", "key", 2)
+            sleep.assert_called_once_with(2)
+            self.assertFalse(snapshot.exists())
+
     def test_pending_jobs_are_filtered_by_equipment(self):
         with tempfile.TemporaryDirectory() as directory:
             state_dir = Path(directory)
@@ -65,6 +118,7 @@ class StatusRecoveryTests(unittest.TestCase):
                 patch("sys.argv", arguments),
                 patch("agent.send", side_effect=fake_send),
                 patch("agent.prepare_collection_job", return_value="C"),
+                patch("recovery.recover_local_state"),
             ):
                 main()
             self.assertTrue(previous_started.is_set())

@@ -197,6 +197,9 @@ def _send(job_id, state_dir, server, key, interval):
         "X-SHA256": sha256,
     }
     while True:
+        if kind == "content" and not (state_dir / job_id).is_file():
+            # 서버에 사본이나 완료 결과가 남았는지 먼저 확인한다.
+            break
         try:
             if kind == "delete":
                 response = requests.post(
@@ -308,6 +311,9 @@ def _send(job_id, state_dir, server, key, interval):
             )
             return
         if result["state"] == "failed":
+            if result.get("server_recovery"):
+                time.sleep(interval)
+                continue
             if result.get("retransmit") and (state_dir / job_id).is_file():
                 try:
                     with (
@@ -393,6 +399,11 @@ def main():
             pending_jobs,
         )
         return
+    from recovery import recover_local_state
+
+    recover_local_state(
+        args.state_dir, args.equipment, args.server.rstrip("/"), key, args.interval
+    )
     old_jobs = pending_jobs(args.state_dir, args.equipment)
     if args.resume:
         old_jobs = [job_id for job_id in old_jobs if job_id != args.resume]
