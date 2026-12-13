@@ -22,14 +22,14 @@ EXTENSIONS = (
 )
 
 
-def request(server: str, key: str, path: str, body: dict | None = None) -> dict | bytes:
+def request(server: str, key: str, path: str, body: dict | None = None, *, raw: bool = False) -> dict | bytes:
     data = json.dumps(body).encode() if body is not None else None
     headers = {'X-Operator-Key': key}
     if data is not None:
         headers['Content-Type'] = 'application/json'
     with urlopen(Request(server + path, data=data, headers=headers), timeout=10) as response:
         payload = response.read()
-        if response.headers.get_content_type() == 'application/json':
+        if not raw and response.headers.get_content_type() == 'application/json':
             return json.loads(payload)
         return payload
 
@@ -108,7 +108,7 @@ def main() -> None:
             file_id = detail['file']['id']
             result = request(server, key, f'/api/files/{file_id}/rollbacks/', {'request_id': str(uuid.uuid4()), 'version_id': version['id']})
             after = request(server, key, f'/api/files/{file_id}/')
-            content = request(server, key, f"/api/files/{file_id}/versions/{version['id']}/content/")
+            content = request(server, key, f"/api/files/{file_id}/versions/{version['id']}/content/", raw=True)
             if result['active_version_id'] != version['id'] or after['file']['active_version_id'] != version['id'] or not any(event['kind'] == 'rollback' and event['version_id'] == version['id'] for event in after['events']) or content != paths[relative][1] or paths[relative][0].exists():
                 raise RuntimeError(f'롤백 또는 파일 내용 불일치: {relative}')
             print(f'롤백·내용 확인: {relative}', flush=True)
