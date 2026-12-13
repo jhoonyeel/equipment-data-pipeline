@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
-import { ApiError, dashboardApi } from './dashboard';
+import { dashboardApi } from './dashboard';
 import { dashboardQueries, queryKeys } from './queries';
 
 const json = (body: unknown, status = 200) =>
@@ -9,27 +9,6 @@ const json = (body: unknown, status = 200) =>
 
 afterEach(() => {
   vi.unstubAllGlobals();
-});
-
-describe('세션 API', () => {
-  it('401은 로그인되지 않은 상태로 해석한다', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json({ error: '로그인이 필요합니다.' }, 401)));
-    await expect(dashboardApi.session()).resolves.toBeNull();
-  });
-
-  it('서버 오류는 로그인되지 않은 상태로 오인하지 않는다', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json({ error: '서버 오류' }, 500)));
-    await expect(dashboardApi.session()).rejects.toMatchObject({
-      status: 500,
-      message: '서버 오류',
-    });
-    await expect(dashboardApi.session()).rejects.toBeInstanceOf(ApiError);
-  });
-
-  it('네트워크 오류를 호출자에게 전달한다', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('network error')));
-    await expect(dashboardApi.session()).rejects.toThrow('network error');
-  });
 });
 
 describe('대시보드 쿼리', () => {
@@ -69,35 +48,6 @@ describe('대시보드 쿼리', () => {
 });
 
 describe('Agent 데이터 대시보드 API 계약', () => {
-  it('로그인 요청에 계정 정보를 담고 성공한 세션을 반환한다', async () => {
-    const fetcher = vi.fn().mockResolvedValue(json({ username: 'operator', csrf: 'csrf-token' }));
-    vi.stubGlobal('fetch', fetcher);
-
-    await expect(dashboardApi.login('operator', 'password')).resolves.toEqual({
-      username: 'operator',
-      csrf: 'csrf-token',
-    });
-    expect(fetcher).toHaveBeenCalledWith(
-      '/api/session/',
-      expect.objectContaining({
-        method: 'POST',
-        credentials: 'same-origin',
-        body: JSON.stringify({ username: 'operator', password: 'password' }),
-      }),
-    );
-  });
-
-  it('로그인 거부 메시지를 호출자에게 전달한다', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(json({ error: '로그인 정보를 확인하세요.' }, 401)),
-    );
-    await expect(dashboardApi.login('operator', 'wrong')).rejects.toMatchObject({
-      status: 401,
-      message: '로그인 정보를 확인하세요.',
-    });
-  });
-
   it('장비 식별자를 인코딩하여 파일 목록을 요청한다', async () => {
     const fetcher = vi.fn().mockResolvedValue(json({ files: [] }));
     vi.stubGlobal('fetch', fetcher);
@@ -115,18 +65,11 @@ describe('Agent 데이터 대시보드 API 계약', () => {
         json({ request_id: 'request-1', version_id: 7, active_version_id: 7 }, 201),
       );
     vi.stubGlobal('fetch', fetcher);
-    const result = await dashboardApi.rollback(
-      3,
-      7,
-      'csrf-token',
-      '11111111-1111-4111-8111-111111111111',
-      null,
-    );
+    const result = await dashboardApi.rollback(3, 7, '11111111-1111-4111-8111-111111111111', null);
     expect(result).toEqual({ requestId: 'request-1', versionId: 7, activeVersionId: 7 });
     const [url, init] = fetcher.mock.calls[0];
     expect(url).toBe('/api/files/3/rollbacks/');
     expect(init.method).toBe('POST');
-    expect(init.headers['X-CSRF-Token']).toBe('csrf-token');
     expect(JSON.parse(init.body)).toEqual({
       request_id: '11111111-1111-4111-8111-111111111111',
       version_id: 7,
@@ -140,7 +83,7 @@ describe('Agent 데이터 대시보드 API 계약', () => {
       vi.fn().mockResolvedValue(json({ error: '보존된 파일을 확인할 수 없습니다.' }, 409)),
     );
     await expect(
-      dashboardApi.rollback(3, 7, 'token', '11111111-1111-4111-8111-111111111111', null),
+      dashboardApi.rollback(3, 7, '11111111-1111-4111-8111-111111111111', null),
     ).rejects.toMatchObject({
       status: 409,
       message: '보존된 파일을 확인할 수 없습니다.',

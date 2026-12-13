@@ -1,9 +1,4 @@
 /** 화면과 쿼리에서 사용하는 애플리케이션 모델이다. */
-export type Session = {
-  username: string;
-  csrf: string;
-};
-
 export type Equipment = {
   equipment: string;
   online: boolean;

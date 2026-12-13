@@ -27,14 +27,13 @@ class FileApiTests(TestCase):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.override = override_settings(
-            DATA_ROOT=Path(self.temp.name), OPERATOR_API_KEY="operator-test"
+            DATA_ROOT=Path(self.temp.name)
         )
         self.override.enable()
         self.addCleanup(self.override.disable)
         self.incoming = Path(self.temp.name) / "incoming"
         self.incoming.mkdir()
         self.operator = {
-            "HTTP_X_OPERATOR_KEY": "operator-test",
             "HTTP_HOST": "localhost",
         }
 
@@ -231,23 +230,10 @@ class FileApiTests(TestCase):
             1,
         )
 
-    def test_authorization_wrong_version_missing_file_and_replayed_id(self):
+    def test_wrong_version_missing_file_and_replayed_id(self):
         first = self.capture(1, b"A")
         other = self.capture(1, b"Z", equipment="eqB")
         item = EquipmentFile.objects.get(equipment_id="eqA")
-        self.assertEqual(
-            self.client.get("/api/files/", HTTP_HOST="localhost").status_code, 401
-        )
-        self.assertEqual(
-            self.rollback(
-                item.id,
-                first.resolved_version_id,
-                HTTP_HOST="localhost",
-                HTTP_X_AGENT_KEY="test-agent-eqA",
-                HTTP_X_EQUIPMENT_ID="eqA",
-            ).status_code,
-            401,
-        )
         self.assertEqual(
             self.rollback(item.id, other.resolved_version_id).status_code, 404
         )
@@ -312,7 +298,7 @@ class RollbackConcurrencyTests(TransactionTestCase):
         with (
             TemporaryDirectory() as directory,
             override_settings(
-                DATA_ROOT=Path(directory), OPERATOR_API_KEY="operator-test"
+                DATA_ROOT=Path(directory)
             ),
         ):
             incoming = Path(directory) / "incoming"
@@ -364,7 +350,6 @@ class RollbackConcurrencyTests(TransactionTestCase):
                             ),
                             content_type="application/json",
                             HTTP_HOST="localhost",
-                            HTTP_X_OPERATOR_KEY="operator-test",
                         )
                         .status_code
                     )
@@ -397,7 +382,7 @@ class RollbackConcurrencyTests(TransactionTestCase):
         with (
             TemporaryDirectory() as directory,
             override_settings(
-                DATA_ROOT=Path(directory), OPERATOR_API_KEY="operator-test"
+                DATA_ROOT=Path(directory)
             ),
         ):
             incoming = Path(directory) / "incoming"
@@ -434,7 +419,6 @@ class RollbackConcurrencyTests(TransactionTestCase):
                             ),
                             content_type="application/json",
                             HTTP_HOST="localhost",
-                            HTTP_X_OPERATOR_KEY="operator-test",
                         )
                         .status_code
                     )
@@ -453,7 +437,7 @@ class RollbackConcurrencyTests(TransactionTestCase):
         with (
             TemporaryDirectory() as directory,
             override_settings(
-                DATA_ROOT=Path(directory), OPERATOR_API_KEY="operator-test"
+                DATA_ROOT=Path(directory)
             ),
         ):
             incoming = Path(directory) / "incoming"
@@ -503,7 +487,6 @@ class RollbackConcurrencyTests(TransactionTestCase):
                         ),
                         content_type="application/json",
                         HTTP_HOST="localhost",
-                        HTTP_X_OPERATOR_KEY="operator-test",
                     )
                     return response.status_code
                 finally:

@@ -3,7 +3,6 @@ import hmac
 import json
 import logging
 import re
-import secrets
 import time
 import uuid
 from pathlib import Path, PurePosixPath
@@ -44,52 +43,6 @@ def parse_uuid(value):
     return UUID(value)
 
 
-def operator_session(request):
-    csrf = request.session.get("dashboard_csrf")
-    return {"csrf": csrf} if csrf else None
-
-
-def operator_authorized(request):
-    key = request.headers.get("X-Operator-Key", "")
-    if key and settings.OPERATOR_API_KEY and hmac.compare_digest(key, settings.OPERATOR_API_KEY):
-        return True
-    session = operator_session(request)
-    if not session:
-        return False
-    if request.method not in ("GET", "HEAD", "OPTIONS"):
-        token = request.headers.get("X-CSRF-Token", "")
-        return bool(token and hmac.compare_digest(token, session["csrf"]))
-    return True
-
-
-@csrf_exempt
-@require_http_methods(["GET", "POST", "DELETE"])
-def dashboard_session(request):
-    if request.method == "GET":
-        session = operator_session(request)
-        if not session:
-            return JsonResponse({"error": "로그인이 필요합니다."}, status=401)
-        return JsonResponse({"username": "operator", "csrf": session["csrf"]})
-    if request.method == "DELETE":
-        if not operator_authorized(request):
-            return JsonResponse({"error": "인증에 실패했습니다."}, status=401)
-        request.session.flush()
-        return JsonResponse({"ok": True})
-    try:
-        data = json.loads(request.body)
-        username, password = data["username"], data["password"]
-        if not isinstance(username, str) or not isinstance(password, str):
-            raise ValueError()
-    except (ValueError, KeyError, TypeError):
-        return JsonResponse({"error": "로그인 정보를 확인하세요."}, status=400)
-    if username != "operator" or not settings.DASHBOARD_PASSWORD or not hmac.compare_digest(password.encode(), settings.DASHBOARD_PASSWORD.encode()):
-        return JsonResponse({"error": "로그인 정보를 확인하세요."}, status=401)
-    csrf = secrets.token_urlsafe(32)
-    request.session.cycle_key()
-    request.session["dashboard_csrf"] = csrf
-    return JsonResponse({"username": username, "csrf": csrf})
-
-
 @csrf_exempt
 @require_http_methods(["POST"])
 def agent_heartbeat(request):
@@ -112,8 +65,6 @@ def agent_heartbeat(request):
 
 @require_http_methods(["GET"])
 def dashboard_equipment(request):
-    if not operator_authorized(request):
-        return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
     from datetime import timedelta
     equipments = set(settings.AGENT_CREDENTIALS) | set(EquipmentFile.objects.values_list("equipment_id", flat=True)) | set(AgentStatus.objects.values_list("equipment_id", flat=True))
     result = []
@@ -160,8 +111,6 @@ def _versions(item):
 
 @require_http_methods(["GET"])
 def files(request):
-    if not operator_authorized(request):
-        return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
     items = _files_with_source_state().order_by("equipment_id", "relative_path")
     if request.GET.get("equipment"):
         items = items.filter(equipment_id=request.GET["equipment"])
@@ -170,8 +119,6 @@ def files(request):
 
 @require_http_methods(["GET"])
 def file_detail(request, file_id):
-    if not operator_authorized(request):
-        return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
     item = _files_with_source_state().filter(pk=file_id).first()
     if not item:
         return JsonResponse({"error": "파일을 찾을 수 없습니다."}, status=404)
@@ -213,8 +160,6 @@ def file_detail(request, file_id):
 
 @require_http_methods(["GET"])
 def version_content(request, file_id, version_id):
-    if not operator_authorized(request):
-        return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
     item = EquipmentFile.objects.filter(pk=file_id).first()
     version = _versions(item).filter(pk=version_id).first() if item else None
     if not version:
@@ -232,8 +177,6 @@ def version_content(request, file_id, version_id):
 @csrf_exempt
 @require_http_methods(["POST"])
 def rollback(request, file_id):
-    if not operator_authorized(request):
-        return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
     try:
         data = json.loads(request.body)
         if (

@@ -4,7 +4,6 @@
 import argparse
 import hashlib
 import json
-import os
 import time
 import uuid
 from pathlib import Path
@@ -22,9 +21,9 @@ EXTENSIONS = (
 )
 
 
-def request(server: str, key: str, path: str, body: dict | None = None, *, raw: bool = False) -> dict | bytes:
+def request(server: str, path: str, body: dict | None = None, *, raw: bool = False) -> dict | bytes:
     data = json.dumps(body).encode() if body is not None else None
-    headers = {'X-Operator-Key': key}
+    headers = {}
     if data is not None:
         headers['Content-Type'] = 'application/json'
     with urlopen(Request(server + path, data=data, headers=headers), timeout=10) as response:
@@ -34,18 +33,18 @@ def request(server: str, key: str, path: str, body: dict | None = None, *, raw: 
         return payload
 
 
-def wait_for_phase(server: str, key: str, equipment: str, expected: dict, phase: str, timeout: int) -> dict:
+def wait_for_phase(server: str, equipment: str, expected: dict, phase: str, timeout: int) -> dict:
     deadline = time.monotonic() + timeout
     pending = set(expected)
     results = {}
     while pending and time.monotonic() < deadline:
-        listing = request(server, key, f'/api/files/?equipment={quote(equipment, safe="")}')
+        listing = request(server, f'/api/files/?equipment={quote(equipment, safe="")}')
         by_path = {item['path']: item for item in listing['files']}
         for relative in list(pending):
             file = by_path.get(relative)
             if not file:
                 continue
-            detail = request(server, key, f"/api/files/{file['id']}/")
+            detail = request(server, f"/api/files/{file['id']}/")
             hashes = {version['sha256'] for version in detail['versions'] if version['available']}
             kinds = {event['kind'] for event in detail['events']}
             initial, modified = expected[relative]
@@ -74,11 +73,10 @@ def main() -> None:
     parser.add_argument('--server', default='http://127.0.0.1:8000', help='Data Server 주소')
     parser.add_argument('--timeout', type=positive_int, default=120, help='각 수집 단계 제한 시간(초)')
     args = parser.parse_args()
-    key = os.environ.get('OPERATOR_API_KEY', 'local-operator-key')
     server = args.server.rstrip('/')
-    # 인증 오류를 파일 생성 전에 확인한다.
+    # 파일 생성 전에 서버 연결을 확인한다.
     try:
-        request(server, key, f'/api/files/?equipment={quote(args.equipment, safe="")}')
+        request(server, f'/api/files/?equipment={quote(args.equipment, safe="")}')
         directory = create_run_directory(args.root, 'formats', parser)
         root = args.root.resolve()
         expected = {}
@@ -96,19 +94,19 @@ def main() -> None:
         time.sleep(2)
         for path, initial, _ in paths.values():
             path.write_bytes(initial)
-        wait_for_phase(server, key, args.equipment, expected, 'created', args.timeout)
+        wait_for_phase(server, args.equipment, expected, 'created', args.timeout)
         for path, _, modified in paths.values():
             path.write_bytes(modified)
-        wait_for_phase(server, key, args.equipment, expected, 'modified', args.timeout)
+        wait_for_phase(server, args.equipment, expected, 'modified', args.timeout)
         for path, _, _ in paths.values():
             path.unlink()
-        details = wait_for_phase(server, key, args.equipment, expected, 'deleted', args.timeout)
+        details = wait_for_phase(server, args.equipment, expected, 'deleted', args.timeout)
         for relative, detail in details.items():
             version = next(v for v in detail['versions'] if v['sha256'] == expected[relative][0] and v['available'])
             file_id = detail['file']['id']
-            result = request(server, key, f'/api/files/{file_id}/rollbacks/', {'request_id': str(uuid.uuid4()), 'version_id': version['id']})
-            after = request(server, key, f'/api/files/{file_id}/')
-            content = request(server, key, f"/api/files/{file_id}/versions/{version['id']}/content/", raw=True)
+            result = request(server, f'/api/files/{file_id}/rollbacks/', {'request_id': str(uuid.uuid4()), 'version_id': version['id']})
+            after = request(server, f'/api/files/{file_id}/')
+            content = request(server, f"/api/files/{file_id}/versions/{version['id']}/content/", raw=True)
             if result['active_version_id'] != version['id'] or after['file']['active_version_id'] != version['id'] or not any(event['kind'] == 'rollback' and event['version_id'] == version['id'] for event in after['events']) or content != paths[relative][1] or paths[relative][0].exists():
                 raise RuntimeError(f'롤백 또는 파일 내용 불일치: {relative}')
             print(f'롤백·내용 확인: {relative}', flush=True)

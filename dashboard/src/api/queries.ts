@@ -2,7 +2,6 @@ import { queryOptions } from '@tanstack/react-query';
 import { dashboardApi } from './dashboard';
 
 export const queryKeys = {
-  session: ['session'] as const,
   equipment: ['equipment'] as const,
   files: {
     all: ['files'] as const,
@@ -12,12 +11,6 @@ export const queryKeys = {
 };
 
 export const dashboardQueries = {
-  session: () =>
-    queryOptions({
-      queryKey: queryKeys.session,
-      queryFn: dashboardApi.session,
-      retry: false,
-    }),
   equipment: () =>
     queryOptions({
       queryKey: queryKeys.equipment,

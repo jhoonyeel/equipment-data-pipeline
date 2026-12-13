@@ -1,28 +1,13 @@
 import { useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  Activity,
-  FileClock,
-  HardDrive,
-  LayoutDashboard,
-  LogOut,
-  RefreshCw,
-  ShieldCheck,
-} from 'lucide-react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Activity, FileClock, HardDrive, LayoutDashboard, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { dashboardApi } from '@/api/dashboard';
 import { dashboardQueries, queryKeys } from '@/api/queries';
-import type { Session } from '@/types/models';
 import { EquipmentCards } from './EquipmentCards';
 import { FileBrowser } from './FileBrowser';
 import { FileDetails } from './FileDetails';
 
-type DashboardProps = {
-  session: Session;
-  onLogout: () => void;
-};
-
-export function Dashboard({ session, onLogout }: DashboardProps) {
+export function Dashboard() {
   const queryClient = useQueryClient();
   const [selectedEquipment, setEquipment] = useState('eqA');
   const [folder, setFolder] = useState<string[]>([]);
@@ -30,11 +15,6 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
 
   const statuses = useQuery(dashboardQueries.equipment());
   const files = useQuery(dashboardQueries.files(selectedEquipment));
-
-  const logout = useMutation({
-    mutationFn: () => dashboardApi.logout(session.csrf),
-    onSuccess: onLogout,
-  });
 
   const handleEquipmentSelect = (name: string) => {
     setEquipment(name);
@@ -74,13 +54,6 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
       <main className="min-w-0">
         <header className="flex h-[68px] items-center justify-between border-b border-surface-4 bg-surface-1 px-8 max-[650px]:h-[54px] max-[650px]:px-5">
           <div className="font-bold">데이터 대시보드</div>
-          <div className="flex items-center gap-3.5 text-caption text-ink-3">
-            <ShieldCheck size={16} />
-            <span className="max-[650px]:hidden">{session.username} · 운영자</span>
-            <Button variant="ghost" size="sm" onClick={() => logout.mutate()} aria-label="로그아웃">
-              <LogOut size={15} /> 로그아웃
-            </Button>
-          </div>
         </header>
         <div className="mx-auto max-w-[1500px] p-8 max-[650px]:px-4 max-[650px]:py-[22px]">
           <div className="mb-roomy flex items-start justify-between gap-standard">
@@ -120,12 +93,7 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
               setFileId={setFileId}
             />
             {fileId !== null ? (
-              <FileDetails
-                key={fileId}
-                fileId={fileId}
-                selectedEquipment={selectedEquipment}
-                csrf={session.csrf}
-              />
+              <FileDetails key={fileId} fileId={fileId} selectedEquipment={selectedEquipment} />
             ) : (
               <section className="panel">
                 <div className="empty min-h-[430px]">

@@ -1,13 +1,11 @@
-import type { Session } from '@/types/models';
 import type {
-  SessionDto,
   EquipmentDto,
   FileDto,
   FileDetailDto,
   RollbackRequestDto,
   RollbackResponseDto,
 } from './dto';
-import { mapSession, mapEquipment, mapFile, mapFileDetail, mapRollbackResult } from './mapper';
+import { mapEquipment, mapFile, mapFileDetail, mapRollbackResult } from './mapper';
 
 export class ApiError extends Error {
   status: number;
@@ -31,32 +29,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
-async function getSession(): Promise<Session | null> {
-  try {
-    return mapSession(await request<SessionDto>('/session/'));
-  } catch (error) {
-    if (error instanceof ApiError && error.status === 401) return null;
-    throw error;
-  }
-}
-
 export const dashboardApi = {
-  session: getSession,
-
-  login: async (username: string, password: string) =>
-    mapSession(
-      await request<SessionDto>('/session/', {
-        method: 'POST',
-        body: JSON.stringify({ username, password }),
-      }),
-    ),
-
-  logout: (csrf: string) =>
-    request('/session/', {
-      method: 'DELETE',
-      headers: { 'X-CSRF-Token': csrf },
-    }),
-
   equipment: async () => {
     const data = await request<{ equipment: EquipmentDto[] }>('/dashboard/equipment/');
     return { equipment: data.equipment.map(mapEquipment) };
@@ -74,7 +47,6 @@ export const dashboardApi = {
   rollback: async (
     id: number,
     version: number,
-    csrf: string,
     requestId: string,
     expectedActiveVersionId: number | null,
   ) => {
@@ -85,7 +57,6 @@ export const dashboardApi = {
     };
     const data = await request<RollbackResponseDto>(`/files/${id}/rollbacks/`, {
       method: 'POST',
-      headers: { 'X-CSRF-Token': csrf },
       body: JSON.stringify(payload),
     });
     return mapRollbackResult(data);

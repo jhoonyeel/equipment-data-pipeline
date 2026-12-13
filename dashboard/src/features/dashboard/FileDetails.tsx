@@ -15,10 +15,9 @@ import {
 type FileDetailsProps = {
   fileId: number;
   selectedEquipment: string;
-  csrf: string;
 };
 
-export function FileDetails({ fileId, selectedEquipment, csrf }: FileDetailsProps) {
+export function FileDetails({ fileId, selectedEquipment }: FileDetailsProps) {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<'versions' | 'events'>('versions');
   const [notice, setNotice] = useState('');
@@ -39,7 +38,6 @@ export function FileDetails({ fileId, selectedEquipment, csrf }: FileDetailsProp
       dashboardApi.rollback(
         fileId,
         request.versionId,
-        csrf,
         request.requestId,
         request.expectedActiveVersionId,
       ),

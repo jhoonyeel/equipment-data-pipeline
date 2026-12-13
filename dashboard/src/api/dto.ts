@@ -1,9 +1,4 @@
 /** Data Server HTTP 응답과 요청의 필드 이름을 그대로 표현한다. */
-export type SessionDto = {
-  username: string;
-  csrf: string;
-};
-
 export type EquipmentDto = {
   equipment: string;
   online: boolean;

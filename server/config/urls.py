@@ -2,7 +2,6 @@ from django.urls import path
 from ingestion import views
 
 urlpatterns = [
-    path("api/session/", views.dashboard_session),
     path("api/agent/heartbeat/", views.agent_heartbeat),
     path("api/dashboard/equipment/", views.dashboard_equipment),
     path("api/jobs/", views.submit),

@@ -4,7 +4,6 @@ import type {
   FileEvent,
   FileItem,
   RollbackResult,
-  Session,
   Version,
 } from '@/types/models';
 import type {
@@ -13,14 +12,8 @@ import type {
   FileDto,
   FileEventDto,
   RollbackResponseDto,
-  SessionDto,
   VersionDto,
 } from './dto';
-
-export const mapSession = (dto: SessionDto): Session => ({
-  username: dto.username,
-  csrf: dto.csrf,
-});
 
 export const mapEquipment = (dto: EquipmentDto): Equipment => ({
   equipment: dto.equipment,
