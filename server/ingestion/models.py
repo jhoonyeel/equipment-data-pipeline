@@ -29,6 +29,7 @@ class Job(models.Model):
         RETRYING = "retrying"
         COMPLETE = "complete"
         FAILED = "failed"
+        SKIPPED = "skipped"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     equipment_id = models.CharField(max_length=100)
@@ -39,6 +40,10 @@ class Job(models.Model):
         max_length=16, choices=State.choices, default=State.RECEIVING
     )
     error = models.TextField(blank=True)
+    attempt_id = models.UUIDField(null=True, blank=True)
+    progress_bytes = models.PositiveBigIntegerField(default=0)
+    progress_at = models.DateTimeField(null=True, blank=True)
+    failure_count = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
     resolved_version = models.ForeignKey(
         "FileVersion",
@@ -60,3 +65,19 @@ class FileEvent(models.Model):
     job = models.OneToOneField(Job, on_delete=models.PROTECT, related_name="event")
     kind = models.CharField(max_length=16, default="created")
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class SkippedSequence(models.Model):
+    """서버가 받지 못한 순서를 건너뛴 근거를 보존한다."""
+
+    equipment_file = models.ForeignKey(EquipmentFile, on_delete=models.PROTECT)
+    sequence = models.PositiveBigIntegerField()
+    reason = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [  # noqa: RUF012 - Django 모델 제약 선언
+            models.UniqueConstraint(
+                fields=["equipment_file", "sequence"], name="unique_skipped_sequence"
+            )
+        ]

@@ -10,6 +10,68 @@ from agent import send
 
 
 class StatusRecoveryTests(unittest.TestCase):
+    def test_missing_previous_copy_is_resent_before_successor_finishes(self):
+        """서버가 빠진 순서를 알리면 같은 이전 작업을 전송한다."""
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory)
+            with sqlite3.connect(state_dir / "state.sqlite3") as db:
+                db.execute(
+                    "CREATE TABLE jobs (id TEXT, equipment TEXT, path TEXT, sequence INTEGER, sha256 TEXT)"
+                )
+                db.executemany(
+                    "INSERT INTO jobs VALUES (?, ?, ?, ?, ?)",
+                    [
+                        ("B", "eqA", "result.csv", 1, "b-hash"),
+                        ("C", "eqA", "result.csv", 2, "c-hash"),
+                    ],
+                )
+            (state_dir / "B").write_bytes(b"B")
+            (state_dir / "C").write_bytes(b"C")
+            waiting = Mock()
+            waiting.json.return_value = {"state": "ready", "missing_sequence": 1}
+            done = Mock()
+            done.json.return_value = {"state": "complete"}
+            with (
+                patch("agent.requests.post", return_value=Mock()) as post,
+                patch("agent.requests.get", side_effect=[waiting, done, done]),
+                patch("agent.time.sleep"),
+            ):
+                send("C", state_dir, "http://server", "key", 0)
+            self.assertEqual(
+                [call.kwargs["headers"]["X-Job-Id"] for call in post.call_args_list],
+                ["C", "B"],
+            )
+            self.assertFalse((state_dir / "B").exists())
+            self.assertFalse((state_dir / "C").exists())
+
+    def test_missing_previous_copy_is_reported(self):
+        """이전 사본이 없을 때 서버에 순서 누락을 알린다."""
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory)
+            with sqlite3.connect(state_dir / "state.sqlite3") as db:
+                db.execute(
+                    "CREATE TABLE jobs (id TEXT, equipment TEXT, path TEXT, sequence INTEGER, sha256 TEXT)"
+                )
+                db.execute(
+                    "INSERT INTO jobs VALUES (?, ?, ?, ?, ?)",
+                    ("C", "eqA", "result.csv", 2, "hash"),
+                )
+            (state_dir / "C").write_bytes(b"C")
+            waiting = Mock()
+            waiting.json.return_value = {"state": "ready", "missing_sequence": 1}
+            done = Mock()
+            done.json.return_value = {"state": "complete"}
+            with (
+                patch("agent.requests.post", return_value=Mock()) as post,
+                patch("agent.requests.get", side_effect=[waiting, done]),
+                patch("agent.time.sleep"),
+            ):
+                send("C", state_dir, "http://server", "key", 0)
+            self.assertEqual(
+                post.call_args_list[1].args[0], "http://server/api/jobs/C/skip-missing/"
+            )
+            self.assertEqual(post.call_args_list[1].kwargs["data"], {"sequence": 1})
+
     def test_connection_failure_keeps_copy_until_completion(self):
         """상태 조회 중 연결이 끊겨도 완료를 확인할 때까지 사본을 보관한다."""
         with tempfile.TemporaryDirectory() as directory:
