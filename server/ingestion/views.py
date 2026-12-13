@@ -23,7 +23,13 @@ def authorized(request):
 
 def job_response(job, code=200):
     return JsonResponse(
-        {"id": str(job.id), "state": job.state, "error": job.error}, status=code
+        {
+            "id": str(job.id),
+            "state": job.state,
+            "error": job.error,
+            "version_id": job.resolved_version_id,
+        },
+        status=code,
     )
 
 

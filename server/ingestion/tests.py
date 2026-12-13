@@ -2,13 +2,21 @@ import hashlib
 import os
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from unittest.mock import patch
 
 from celery.exceptions import Retry
 from django.conf import settings
-from django.test import TestCase, override_settings
+from django.db import close_old_connections
+from django.test import (
+    TestCase,
+    TransactionTestCase,
+    override_settings,
+    skipUnlessDBFeature,
+)
 
 from .models import FileEvent, FileVersion, Job
 from .tasks import cleanup_completed_incoming_files, store_job
@@ -216,6 +224,7 @@ class PeriodicCleanupTests(TestCase):
             job.refresh_from_db()
             self.assertEqual(job.state, Job.State.RETRYING)
             self.assertFalse(FileVersion.objects.filter(job=job).exists())
+
             self.assertFalse(FileEvent.objects.filter(job=job).exists())
             self.assertTrue(incoming.exists())
             self.assertEqual(
@@ -249,3 +258,141 @@ class PeriodicCleanupTests(TestCase):
             job.refresh_from_db()
             self.assertEqual(job.state, Job.State.FAILED)
             self.assertFalse(FileVersion.objects.filter(job=job).exists())
+
+
+class VersionDeduplicationTests(TestCase):
+    def test_same_file_and_hash_reuse_version_but_record_each_job(self):
+        """같은 파일과 내용은 버전을 공유하고 각 수집 이력은 남긴다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            incoming = Path(directory) / "incoming"
+            incoming.mkdir()
+            jobs = []
+            for sequence, content in enumerate((b"A", b"B", b"A"), start=1):
+                job = Job.objects.create(
+                    equipment_id="eqA",
+                    relative_path="result.csv",
+                    sequence=sequence,
+                    sha256=hashlib.sha256(content).hexdigest(),
+                    state=Job.State.READY,
+                )
+                (incoming / str(job.id)).write_bytes(content)
+                store_job.run(str(job.id))
+                job.refresh_from_db()
+                jobs.append(job)
+
+            self.assertEqual(FileVersion.objects.count(), 2)
+            self.assertEqual(FileEvent.objects.count(), 3)
+            self.assertEqual(jobs[0].resolved_version_id, jobs[2].resolved_version_id)
+            self.assertNotEqual(
+                jobs[0].resolved_version_id, jobs[1].resolved_version_id
+            )
+            self.assertEqual(
+                Path(jobs[2].resolved_version.stored_path).read_bytes(), b"A"
+            )
+            self.assertFalse((incoming / str(jobs[2].id)).exists())
+            self.assertEqual(len(list((Path(directory) / "versions").iterdir())), 2)
+            response = self.client.get(
+                f"/api/jobs/{jobs[2].id}/",
+                HTTP_HOST="localhost",
+                HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+            )
+            self.assertEqual(response.json()["version_id"], jobs[0].resolved_version_id)
+
+    def test_same_hash_in_other_equipment_or_path_is_not_reused(self):
+        """다른 장비나 경로는 내용이 같아도 별도의 파일이다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            incoming = Path(directory) / "incoming"
+            incoming.mkdir()
+            for equipment, path in (
+                ("eqA", "a.csv"),
+                ("eqA", "b.csv"),
+                ("eqB", "a.csv"),
+            ):
+                job = Job.objects.create(
+                    equipment_id=equipment,
+                    relative_path=path,
+                    sequence=1,
+                    sha256=hashlib.sha256(b"same").hexdigest(),
+                    state=Job.State.READY,
+                )
+                (incoming / str(job.id)).write_bytes(b"same")
+                store_job.run(str(job.id))
+            self.assertEqual(FileVersion.objects.count(), 3)
+
+    def test_missing_existing_file_does_not_get_reused(self):
+        """기존 버전의 파일이 없다면 새 사본으로 복원 가능한 버전을 저장한다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            incoming = Path(directory) / "incoming"
+            incoming.mkdir()
+            jobs = []
+            for sequence in (1, 2):
+                job = Job.objects.create(
+                    equipment_id="eqA",
+                    relative_path="a.csv",
+                    sequence=sequence,
+                    sha256=hashlib.sha256(b"same").hexdigest(),
+                    state=Job.State.READY,
+                )
+                (incoming / str(job.id)).write_bytes(b"same")
+                store_job.run(str(job.id))
+                job.refresh_from_db()
+                jobs.append(job)
+                if sequence == 1:
+                    Path(job.resolved_version.stored_path).unlink()
+            self.assertNotEqual(
+                jobs[0].resolved_version_id, jobs[1].resolved_version_id
+            )
+            self.assertTrue(Path(jobs[1].resolved_version.stored_path).is_file())
+
+
+class ConcurrentVersionDeduplicationTests(TransactionTestCase):
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_two_workers_do_not_create_duplicate_versions(self):
+        """두 Worker가 같은 파일을 동시에 처리해도 버전은 한 번만 생성한다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            incoming = Path(directory) / "incoming"
+            incoming.mkdir()
+            jobs = []
+            for sequence in (1, 2):
+                job = Job.objects.create(
+                    equipment_id="eqA",
+                    relative_path="same.csv",
+                    sequence=sequence,
+                    sha256=hashlib.sha256(b"same").hexdigest(),
+                    state=Job.State.READY,
+                )
+                (incoming / str(job.id)).write_bytes(b"same")
+                jobs.append(job)
+            barrier = Barrier(2)
+
+            def process(job_id):
+                close_old_connections()
+                try:
+                    barrier.wait(timeout=10)
+                    store_job.run(str(job_id))
+                finally:
+                    close_old_connections()
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(process, job.id) for job in jobs]
+                for future in futures:
+                    future.result(timeout=20)
+
+            for job in jobs:
+                job.refresh_from_db()
+                self.assertEqual(job.state, Job.State.COMPLETE)
+            self.assertEqual(FileVersion.objects.count(), 1)
+            self.assertEqual(FileEvent.objects.count(), 2)
+            self.assertEqual(jobs[0].resolved_version_id, jobs[1].resolved_version_id)

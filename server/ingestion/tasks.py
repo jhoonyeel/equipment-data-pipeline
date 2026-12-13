@@ -2,13 +2,14 @@ import logging
 import os
 import shutil
 import time
+from pathlib import Path
 from uuid import UUID
 
 from celery import shared_task
 from django.conf import settings
 from django.db import transaction
 
-from .models import FileEvent, FileVersion, Job
+from .models import EquipmentFile, FileEvent, FileVersion, Job
 
 logger = logging.getLogger(__name__)
 
@@ -25,19 +26,40 @@ def store_job(self, job_id):
     destination = settings.DATA_ROOT / "versions" / str(job.id)
     partial = destination.with_suffix(".partial")
     try:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, partial)
-        os.replace(partial, destination)
+        if not source.is_file():
+            raise FileNotFoundError(f"수신 파일을 찾을 수 없습니다: {source}")
         with transaction.atomic():
             job = Job.objects.select_for_update().get(pk=job_id)
-            FileVersion.objects.get_or_create(
-                job=job,
-                defaults={"stored_path": str(destination), "sha256": job.sha256},
+            equipment_file, _ = EquipmentFile.objects.get_or_create(
+                equipment_id=job.equipment_id, relative_path=job.relative_path
             )
+            # 같은 파일의 중복 판별과 버전 생성을 한 번에 한 작업만 수행한다.
+            EquipmentFile.objects.select_for_update().get(pk=equipment_file.pk)
+            existing_versions = FileVersion.objects.filter(
+                job__equipment_id=job.equipment_id,
+                job__relative_path=job.relative_path,
+                sha256=job.sha256,
+            ).order_by("id")
+            version = next(
+                (
+                    candidate
+                    for candidate in existing_versions
+                    if Path(candidate.stored_path).is_file()
+                ),
+                None,
+            )
+            if version is None:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, partial)
+                os.replace(partial, destination)
+                version = FileVersion.objects.create(
+                    job=job, stored_path=str(destination), sha256=job.sha256
+                )
             FileEvent.objects.get_or_create(job=job, defaults={"kind": "created"})
+            job.resolved_version = version
             job.state = Job.State.COMPLETE
             job.error = ""
-            job.save(update_fields=["state", "error"])
+            job.save(update_fields=["resolved_version", "state", "error"])
     except OSError as exc:
         try:
             partial.unlink(missing_ok=True)
