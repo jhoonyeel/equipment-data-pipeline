@@ -22,6 +22,7 @@ from kombu.exceptions import OperationalError
 
 from .models import (
     AgentIncident,
+    AgentStatus,
     EquipmentFile,
     FileEvent,
     FileVersion,
@@ -87,6 +88,38 @@ def dashboard_session(request):
     request.session.cycle_key()
     request.session["dashboard_csrf"] = csrf
     return JsonResponse({"username": username, "csrf": csrf})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def agent_heartbeat(request):
+    if not authorized(request):
+        return JsonResponse({"error": "Agent 인증에 실패했습니다."}, status=401)
+    try:
+        data = json.loads(request.body)
+        activity = data["activity"]
+        failures = data.get("initial_failures", 0)
+        if activity not in ("collecting", "watching", "recovering", "error") or type(failures) is not int or not 0 <= failures <= 2147483647:
+            raise ValueError()
+    except (ValueError, TypeError, KeyError):
+        return JsonResponse({"error": "상태 정보가 올바르지 않습니다."}, status=400)
+    AgentStatus.objects.update_or_create(equipment_id=request.headers["X-Equipment-Id"], defaults={"last_seen": timezone.now(), "activity": activity, "initial_failures": failures})
+    return JsonResponse({"ok": True})
+
+
+@require_http_methods(["GET"])
+def dashboard_equipment(request):
+    if not operator_authorized(request):
+        return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
+    from datetime import timedelta
+    equipments = set(settings.AGENT_CREDENTIALS) | set(EquipmentFile.objects.values_list("equipment_id", flat=True)) | set(AgentStatus.objects.values_list("equipment_id", flat=True))
+    result = []
+    for equipment in sorted(equipments):
+        status = AgentStatus.objects.filter(pk=equipment).first()
+        jobs = Job.objects.filter(equipment_id=equipment)
+        last = FileEvent.objects.filter(job__equipment_id=equipment, job__state=Job.State.COMPLETE, job__kind="content").aggregate(value=Max("created_at"))["value"]
+        result.append({"equipment": equipment, "online": bool(status and status.last_seen >= timezone.now() - timedelta(seconds=45)), "last_seen": status.last_seen.isoformat() if status else None, "activity": status.activity if status else None, "initial_failures": status.initial_failures if status else 0, "pending": jobs.filter(state__in=[Job.State.RECEIVING, Job.State.READY, Job.State.PROCESSING]).count(), "retrying": jobs.filter(state=Job.State.RETRYING).count(), "failed": jobs.filter(state__in=[Job.State.FAILED, Job.State.LOST, Job.State.SKIPPED]).count(), "last_completed": last.isoformat() if last else None})
+    return JsonResponse({"equipment": result})
 
 
 def _file_payload(item):

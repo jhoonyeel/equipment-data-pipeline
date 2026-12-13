@@ -3,6 +3,8 @@ from ingestion import views
 
 urlpatterns = [
     path("api/session/", views.dashboard_session),
+    path("api/agent/heartbeat/", views.agent_heartbeat),
+    path("api/dashboard/equipment/", views.dashboard_equipment),
     path("api/jobs/", views.submit),
     path("api/jobs/<uuid:job_id>/", views.status),
     path("api/jobs/<uuid:job_id>/skip-missing/", views.skip_missing),

@@ -3,8 +3,6 @@
 import errno
 import hashlib
 import logging
-
-import requests
 import os
 import queue
 import sqlite3
@@ -12,6 +10,8 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
+
+import requests
 
 from incidents import report_pending_incidents
 from watchdog.events import FileSystemEventHandler
@@ -429,6 +429,26 @@ class CollectionWatcher:
                 logger.warning("Agent 오류 기록 전달을 재시도합니다.", exc_info=True)
             self.stopping.wait(max(1, self.interval))
 
+    def _heartbeat_worker(self):
+        while not self.stopping.is_set():
+            try:
+                with sqlite3.connect(self.state_dir / "state.sqlite3") as db:
+                    row = db.execute("SELECT status, failures FROM initial_collection WHERE equipment=?", (self.equipment,)).fetchone()
+                activity = "collecting" if row and row[0] == "collecting" else "watching"
+                if not self.recovery_complete.is_set():
+                    activity = "recovering"
+                if not self.observer.is_alive():
+                    activity = "error"
+                response = requests.post(f"{self.server}/api/agent/heartbeat/", headers={"X-Agent-Key": self.key, "X-Equipment-Id": self.equipment}, json={"activity": activity, "initial_failures": row[1] if row else 0}, timeout=2)
+                response.raise_for_status()
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code in (401, 403):
+                    logger.error("Agent 상태 보고 인증 실패")
+                    return
+            except (requests.RequestException, sqlite3.Error):
+                logger.warning("Agent 상태 보고 실패")
+            self.stopping.wait(15)
+
     def _retry_read_worker(self):
         while not self.stopping.wait(min(1.0, max(0.05, self.read_retry_interval))):
             now = time.monotonic()
@@ -535,6 +555,7 @@ class CollectionWatcher:
                 (self._send_worker, 4),
                 (self._initial_monitor, 1),
                 (self._report_worker, 1),
+                (self._heartbeat_worker, 1),
                 (self._retry_read_worker, 1),
                 (self._retry_send_worker, 1),
             ):
