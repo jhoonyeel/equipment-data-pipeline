@@ -21,6 +21,8 @@ curl 'http://127.0.0.1:8000/api/files/1/versions/1/content/' --output restored-f
 
 ## 롤백
 
+롤백은 `application/json` 요청만 받는다. 브라우저 요청의 `Origin`이 요청 대상 또는 설정된 대시보드 출처와 다르거나 Fetch Metadata가 다른 출처를 나타내면 거절한다. Vite 프록시의 기본 출처는 `localhost:5173`과 `127.0.0.1:5173`이며, 변경할 때는 서버의 `DASHBOARD_TRUSTED_ORIGINS`를 쉼표로 구분해 설정한다. `curl`처럼 브라우저 출처 헤더가 없는 로컬 클라이언트는 JSON으로 요청할 수 있다. 이는 브라우저 간 출처를 구분하는 제한이며 사용자 인증은 아니다.
+
 ```bash
 curl -X POST 'http://127.0.0.1:8000/api/files/1/rollbacks/' \
   -H 'Content-Type: application/json' \
