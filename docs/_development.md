@@ -28,6 +28,8 @@ uv run --project agent python agent/agent.py --root T_drive/eqA --equipment eqA 
 
 Agent는 남은 작업을 복구하면서 감시를 시작합니다. `--watch` 대신 `--resume-pending`을 사용하면 남은 작업만 재시도합니다. 읽기 실패와 사본 제거 내역은 Agent의 SQLite 상태 파일에 기록됩니다. 기본 사본 한도와 최소 여유 공간은 각각 파일 시스템 전체 용량의 10%이며 `AGENT_SPOOL_PERCENT`, `AGENT_MIN_FREE_PERCENT`로 조정합니다. 현재 사본 잠금은 Linux·macOS의 `fcntl`을 사용합니다. 한도보다 큰 파일의 최종 처리 정책은 이슈 #14에서 다룹니다.
 
+감시 중 읽기에 실패한 파일은 기본 30초 후 다시 수집 대기열에 넣습니다. `READ_RETRY_INTERVAL_SECONDS`로 간격을 조정할 수 있습니다. Agent 상태 DB가 없거나 손상됐다면 서버 연결을 통해 기존 순서를 확인한 뒤 현재 파일을 수집합니다.
+
 서버와 Worker는 일반 사용자로 실행합니다. 공유 파일 볼륨의 권한은 `data-init` 서비스가 실행 전에 맞춥니다. PostgreSQL 연결에는 비밀번호 인증을 사용하고 Redis도 로컬 개발용 비밀번호를 사용합니다. Compose의 기본 계정과 비밀번호는 개발·시연용이며 운영 환경의 설정이 아닙니다. Redis는 주기적 스냅샷으로 설정되어 있으나 모든 메시지의 영속성을 보장하지 않으며 서버 DB 기준의 작업 재등록도 일부 상황만 검증했습니다.
 
 수집 순서·재시도·시도 파일 정리의 정책과 구현 범위는 [수집 예외·복구 정책](sdd/failure-recovery-policy.md), 동일 내용의 버전 재사용은 [설계 결정 기록](sdd/design-decisions.md#변경-이력과-파일-버전)을 참고한다.
