@@ -218,3 +218,66 @@ def cleanup_completed_incoming_files():
                 job_id,
                 exc_info=True,
             )
+
+
+@shared_task
+def cleanup_abandoned_attempt_files():
+    """사용 중이거나 버전으로 보존된 파일을 제외한 오래된 시도 파일을 정리한다."""
+    attempts_root = settings.DATA_ROOT / "versions" / "attempts"
+    if not attempts_root.is_dir():
+        return
+    cutoff = time.time() - settings.ATTEMPT_CLEANUP_MIN_AGE_SECONDS
+
+    for job_dir in attempts_root.iterdir():
+        try:
+            job_id = UUID(job_dir.name)
+            if (
+                str(job_id) != job_dir.name
+                or job_dir.is_symlink()
+                or not job_dir.is_dir()
+            ):
+                continue
+            for attempt_file in job_dir.iterdir():
+                try:
+                    attempt_id = UUID(attempt_file.name)
+                    if (
+                        str(attempt_id) != attempt_file.name
+                        or attempt_file.is_symlink()
+                    ):
+                        continue
+                    if (
+                        not attempt_file.is_file()
+                        or attempt_file.stat().st_mtime > cutoff
+                    ):
+                        continue
+                    # Worker의 권한 확인·버전 기록과 같은 작업 행으로 직렬화한다.
+                    with transaction.atomic():
+                        job = Job.objects.select_for_update().filter(pk=job_id).first()
+                        if job is None:
+                            continue
+                        if (
+                            job.state == Job.State.PROCESSING
+                            and job.attempt_id == attempt_id
+                        ):
+                            continue
+                        if FileVersion.objects.filter(
+                            stored_path=str(attempt_file)
+                        ).exists():
+                            continue
+                        attempt_file.unlink(missing_ok=True)
+                except ValueError:
+                    continue
+                except OSError:
+                    logger.warning(
+                        "이전 시도의 파일을 정리하지 못했습니다. 파일: %s",
+                        attempt_file,
+                        exc_info=True,
+                    )
+        except ValueError:
+            continue
+        except OSError:
+            logger.warning(
+                "이전 시도의 디렉터리를 확인하지 못했습니다. 경로: %s",
+                job_dir,
+                exc_info=True,
+            )

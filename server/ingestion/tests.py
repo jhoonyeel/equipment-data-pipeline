@@ -24,6 +24,7 @@ from kombu.exceptions import OperationalError
 
 from .models import EquipmentFile, FileEvent, FileVersion, Job, SkippedSequence
 from .tasks import (
+    cleanup_abandoned_attempt_files,
     cleanup_completed_incoming_files,
     recover_pending_jobs,
     store_job,
@@ -309,6 +310,89 @@ class PeriodicCleanupTests(TestCase):
             job.refresh_from_db()
             self.assertEqual(job.state, Job.State.FAILED)
             self.assertFalse(FileVersion.objects.filter(job=job).exists())
+
+
+class AbandonedAttemptCleanupTests(TestCase):
+    def test_cleanup_preserves_active_and_referenced_files(self):
+        """만료된 미참조 시도만 지우고 활성·버전·최신 파일을 보존한다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(
+                DATA_ROOT=Path(directory), ATTEMPT_CLEANUP_MIN_AGE_SECONDS=3600
+            ),
+        ):
+            job = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="data.csv",
+                sequence=1,
+                sha256=hashlib.sha256(b"data").hexdigest(),
+                state=Job.State.PROCESSING,
+                attempt_id=uuid.uuid4(),
+                progress_at=timezone.now(),
+            )
+            attempts = Path(directory) / "versions" / "attempts" / str(job.id)
+            attempts.mkdir(parents=True)
+            active = attempts / str(job.attempt_id)
+            retained = attempts / str(uuid.uuid4())
+            abandoned = attempts / str(uuid.uuid4())
+            recent = attempts / str(uuid.uuid4())
+            for path in (active, retained, abandoned, recent):
+                path.write_bytes(b"data")
+            old = time.time() - 7200
+            for path in (active, retained, abandoned):
+                os.utime(path, (old, old))
+            FileVersion.objects.create(
+                job=job, stored_path=str(retained), sha256=job.sha256
+            )
+            unknown_job = attempts.parent / str(uuid.uuid4())
+            unknown_job.mkdir()
+            unknown_file = unknown_job / str(uuid.uuid4())
+            unknown_file.write_bytes(b"data")
+            os.utime(unknown_file, (old, old))
+
+            cleanup_abandoned_attempt_files.run()
+            cleanup_abandoned_attempt_files.run()
+
+            self.assertFalse(abandoned.exists())
+            for path in (active, retained, recent, unknown_file):
+                self.assertTrue(path.exists())
+
+    def test_cleanup_failure_does_not_block_other_attempts(self):
+        """한 파일의 삭제 실패는 다른 파일의 정리를 막지 않는다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(
+                DATA_ROOT=Path(directory), ATTEMPT_CLEANUP_MIN_AGE_SECONDS=0
+            ),
+        ):
+            job = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="data.csv",
+                sequence=1,
+                sha256=hashlib.sha256(b"data").hexdigest(),
+                state=Job.State.RETRYING,
+            )
+            attempts = Path(directory) / "versions" / "attempts" / str(job.id)
+            attempts.mkdir(parents=True)
+            blocked, other = (attempts / str(uuid.uuid4()) for _ in range(2))
+            blocked.write_bytes(b"data")
+            other.write_bytes(b"data")
+            original_unlink = Path.unlink
+
+            def fail_one(path, *args, **kwargs):
+                if path == blocked:
+                    raise PermissionError("삭제 실패")
+                return original_unlink(path, *args, **kwargs)
+
+            with (
+                patch.object(Path, "unlink", autospec=True, side_effect=fail_one),
+                self.assertLogs("ingestion.tasks", level="WARNING"),
+            ):
+                cleanup_abandoned_attempt_files.run()
+            self.assertTrue(blocked.exists())
+            self.assertFalse(other.exists())
+            cleanup_abandoned_attempt_files.run()
+            self.assertFalse(blocked.exists())
 
 
 class VersionDeduplicationTests(TestCase):

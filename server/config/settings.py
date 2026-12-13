@@ -38,6 +38,12 @@ TEMP_CLEANUP_INTERVAL_SECONDS = int(
 TEMP_CLEANUP_MIN_AGE_SECONDS = int(
     os.environ.get("TEMP_CLEANUP_MIN_AGE_SECONDS", "3600")
 )
+ATTEMPT_CLEANUP_INTERVAL_SECONDS = int(
+    os.environ.get("ATTEMPT_CLEANUP_INTERVAL_SECONDS", "3600")
+)
+ATTEMPT_CLEANUP_MIN_AGE_SECONDS = int(
+    os.environ.get("ATTEMPT_CLEANUP_MIN_AGE_SECONDS", "3600")
+)
 CELERY_BEAT_SCHEDULE = {
     "recover-pending-jobs": {
         "task": "ingestion.tasks.recover_pending_jobs",
@@ -46,6 +52,10 @@ CELERY_BEAT_SCHEDULE = {
     "cleanup-completed-incoming-files": {
         "task": "ingestion.tasks.cleanup_completed_incoming_files",
         "schedule": TEMP_CLEANUP_INTERVAL_SECONDS,
+    },
+    "cleanup-abandoned-attempt-files": {
+        "task": "ingestion.tasks.cleanup_abandoned_attempt_files",
+        "schedule": ATTEMPT_CLEANUP_INTERVAL_SECONDS,
     },
 }
 AGENT_API_KEY = os.environ.get("AGENT_API_KEY", "local-agent-key")
