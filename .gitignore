@@ -1,0 +1,9 @@
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Runtime equipment data
+/T_drive/
+
+# Environment variables
+.env
