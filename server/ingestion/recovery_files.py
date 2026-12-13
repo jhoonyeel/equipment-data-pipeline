@@ -1,6 +1,7 @@
 """수집 데이터의 서버 사본이 남아 있는지 확인한다."""
 
 import hashlib
+import logging
 import stat
 from pathlib import Path
 
@@ -8,8 +9,10 @@ from django.conf import settings
 
 from .models import FileVersion
 
+logger = logging.getLogger(__name__)
 
-def find_verified_version(job):
+
+def find_verified_version(job, *, skip_unreadable=False):
     """같은 장비·경로의 버전 중 실제 내용 해시가 일치하는 사본을 찾는다."""
     versions = FileVersion.objects.filter(
         job__equipment_id=job.equipment_id,
@@ -26,6 +29,14 @@ def find_verified_version(job):
                 return version
         except FileNotFoundError:
             continue
+        except OSError:
+            if not skip_unreadable:
+                raise
+            logger.warning(
+                "기존 버전을 읽지 못해 재사용하지 않습니다: %s",
+                version.id,
+                exc_info=True,
+            )
     return None
 
 

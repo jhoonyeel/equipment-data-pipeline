@@ -3,7 +3,6 @@ import logging
 import time
 import uuid
 from datetime import timedelta
-from pathlib import Path
 from uuid import UUID
 
 from celery import shared_task
@@ -164,19 +163,8 @@ def store_job(self, job_id):
             )
             if job.sequence != equipment_file.last_sequence + 1:
                 raise RuntimeError("작업의 파일별 반영 순서가 변경되었습니다.")
-            existing_versions = FileVersion.objects.filter(
-                job__equipment_id=job.equipment_id,
-                job__relative_path=job.relative_path,
-                sha256=job.sha256,
-            ).order_by("id")
-            version = next(
-                (
-                    candidate
-                    for candidate in existing_versions
-                    if Path(candidate.stored_path).is_file()
-                ),
-                None,
-            )
+            # 새 수신 사본이 있으므로 읽을 수 없거나 해시가 다른 기존 버전은 건너뛴다.
+            version = find_verified_version(job, skip_unreadable=True)
             if version is None:
                 version = FileVersion.objects.create(
                     job=job, stored_path=str(destination), sha256=job.sha256
