@@ -31,6 +31,15 @@ export function FileBrowser({
     else visible.push(item);
   }
 
+  const entries = [
+    ...[...dirs].map((name) => ({ kind: 'folder' as const, name })),
+    ...visible.map((item) => ({
+      kind: 'file' as const,
+      name: item.path.slice(prefix.length),
+      item,
+    })),
+  ].sort((a, b) => compare(a.name, b.name) || a.kind.localeCompare(b.kind));
+
   const handleRootSelect = () => {
     setFolder([]);
   };
@@ -89,37 +98,31 @@ export function FileBrowser({
             파일을 불러오지 못했습니다: {files.error.message}
           </div>
         )}
-        {[...dirs].sort(compare).map((name) => (
+        {entries.map((entry) => (
           <button
-            key={name}
-            className="flex w-full items-center gap-3 rounded-lg border-0 bg-transparent p-3 text-left text-ink-2 hover:bg-brand-4 hover:text-brand-1"
-            onClick={() => handleFolderSelect(name)}
+            key={entry.kind === 'folder' ? `folder:${entry.name}` : `file:${entry.item.id}`}
+            className={`flex w-full items-center gap-3 rounded-lg border-0 p-3 text-left text-ink-2 hover:bg-brand-4 hover:text-brand-1 ${entry.kind === 'file' && fileId === entry.item.id ? 'bg-brand-4 text-brand-1' : 'bg-transparent'}`}
+            onClick={() =>
+              entry.kind === 'folder'
+                ? handleFolderSelect(entry.name)
+                : handleFileSelect(entry.item.id)
+            }
           >
-            <Folder size={18} />
+            {entry.kind === 'folder' ? <Folder size={18} /> : <FileText size={18} />}
             <span data-testid="file-row-name" className="min-w-0 flex-1 truncate font-semibold">
-              {name}
+              {entry.name}
             </span>
+            {entry.kind === 'file' && entry.item.sourceState === 'deleted' && (
+              <span className="badge bg-danger-4 text-danger-1">삭제됨</span>
+            )}
+            {entry.kind === 'file' &&
+              entry.item.sourceState === 'unknown' &&
+              entry.item.activeVersionId === null && (
+                <span className="badge bg-surface-3 text-ink-3">상태 미확인</span>
+              )}
             <ChevronRight size={15} />
           </button>
         ))}
-        {visible
-          .sort((a, b) => compare(a.path.slice(prefix.length), b.path.slice(prefix.length)))
-          .map((item) => (
-            <button
-              key={item.id}
-              className={`flex w-full items-center gap-3 rounded-lg border-0 p-3 text-left text-ink-2 hover:bg-brand-4 hover:text-brand-1 ${fileId === item.id ? 'bg-brand-4 text-brand-1' : 'bg-transparent'}`}
-              onClick={() => handleFileSelect(item.id)}
-            >
-              <FileText size={18} />
-              <span data-testid="file-row-name" className="min-w-0 flex-1 truncate font-semibold">
-                {item.path.slice(prefix.length)}
-              </span>
-              {item.activeVersionId === null && (
-                <span className="badge bg-danger-4 text-danger-1">삭제됨</span>
-              )}
-              <ChevronRight size={15} />
-            </button>
-          ))}
         {!files.isPending && !files.isError && dirs.size === 0 && visible.length === 0 && (
           <div className="empty">
             <FolderOpen size={28} />

@@ -122,6 +122,25 @@ class FileApiTests(TestCase):
         self.assertEqual(detail["versions"], [])
         self.assertIsNone(detail["file"]["active_version_id"])
 
+    def test_source_state_distinguishes_pending_delete_and_rollback(self):
+        item = EquipmentFile.objects.create(equipment_id="eqA", relative_path="data.csv")
+        Job.objects.create(equipment_id="eqA", relative_path="data.csv", sequence=1, sha256="a" * 64, state=Job.State.READY)
+        pending = self.client.get("/api/files/?equipment=eqA", **self.operator).json()["files"][0]
+        self.assertIsNone(pending["active_version_id"])
+        self.assertEqual(pending["source_state"], "unknown")
+        Job.objects.filter(equipment_id="eqA", relative_path="data.csv").delete()
+        first = self.capture(1, b"A")
+        self.assertEqual(self.client.get(f"/api/files/{item.id}/", **self.operator).json()["file"]["source_state"], "present")
+        deletion = Job.objects.create(equipment_id="eqA", relative_path="data.csv", sequence=2, sha256="", kind="delete", state=Job.State.READY)
+        store_job.run(str(deletion.id))
+        self.assertEqual(self.client.get(f"/api/files/{item.id}/", **self.operator).json()["file"]["source_state"], "deleted")
+        self.assertEqual(self.rollback(item.id, first.resolved_version_id).status_code, 201)
+        rolled_back = self.client.get(f"/api/files/{item.id}/", **self.operator).json()["file"]
+        self.assertEqual(rolled_back["active_version_id"], first.resolved_version_id)
+        self.assertEqual(rolled_back["source_state"], "deleted")
+        self.capture(3, b"B", event_kind="created")
+        self.assertEqual(self.client.get(f"/api/files/{item.id}/", **self.operator).json()["file"]["source_state"], "present")
+
     def test_delete_rollback_same_content_recreation_and_new_update(self):
         first = self.capture(1, b"A")
         second = self.capture(2, b"B")

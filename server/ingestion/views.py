@@ -13,7 +13,7 @@ from uuid import UUID
 from django.conf import settings
 from django.core.files.uploadhandler import FileUploadHandler, StopUpload
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import Max, OuterRef, Subquery
 from django.http import FileResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -125,6 +125,18 @@ def dashboard_equipment(request):
     return JsonResponse({"equipment": result})
 
 
+def _files_with_source_state():
+    # 활성 버전은 서버 롤백의 대상이며 장비 원본의 삭제 여부와는 별개다.
+    last_event = FileEvent.objects.filter(
+        job__equipment_id=OuterRef("equipment_id"),
+        job__relative_path=OuterRef("relative_path"),
+        job__state=Job.State.COMPLETE,
+        job__sequence__lte=OuterRef("last_sequence"),
+        kind__in=("created", "modified", "deleted"),
+    ).order_by("-job__sequence", "-created_at").values("kind")[:1]
+    return EquipmentFile.objects.annotate(source_event=Subquery(last_event))
+
+
 def _file_payload(item):
     return {
         "id": item.id,
@@ -132,6 +144,11 @@ def _file_payload(item):
         "path": item.relative_path,
         "active_version_id": item.active_version_id,
         "last_sequence": item.last_sequence,
+        "source_state": (
+            "deleted" if item.source_event == "deleted"
+            else "present" if item.source_event in ("created", "modified")
+            else "unknown"
+        ),
     }
 
 
@@ -145,7 +162,7 @@ def _versions(item):
 def files(request):
     if not operator_authorized(request):
         return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
-    items = EquipmentFile.objects.all().order_by("equipment_id", "relative_path")
+    items = _files_with_source_state().order_by("equipment_id", "relative_path")
     if request.GET.get("equipment"):
         items = items.filter(equipment_id=request.GET["equipment"])
     return JsonResponse({"files": [_file_payload(item) for item in items]})
@@ -155,7 +172,7 @@ def files(request):
 def file_detail(request, file_id):
     if not operator_authorized(request):
         return JsonResponse({"error": "운영자 인증에 실패했습니다."}, status=401)
-    item = EquipmentFile.objects.filter(pk=file_id).first()
+    item = _files_with_source_state().filter(pk=file_id).first()
     if not item:
         return JsonResponse({"error": "파일을 찾을 수 없습니다."}, status=404)
     versions = [

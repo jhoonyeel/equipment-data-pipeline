@@ -25,6 +25,7 @@ export type FileItem = {
   path: string;
   activeVersionId: number | null;
   lastSequence: number;
+  sourceState: 'present' | 'deleted' | 'unknown';
 };
 
 export type Version = {

@@ -36,7 +36,16 @@ describe('대시보드 쿼리', () => {
   it('장비별 파일 목록을 분리해 캐시하고 선택한 장비만 갱신한다', async () => {
     const fetcher = vi.fn(async (url: string) =>
       json({
-        files: [{ id: 1, equipment: 'eqA', path: url, active_version_id: null, last_sequence: 0 }],
+        files: [
+          {
+            id: 1,
+            equipment: 'eqA',
+            path: url,
+            active_version_id: null,
+            last_sequence: 0,
+            source_state: 'unknown',
+          },
+        ],
       }),
     );
     vi.stubGlobal('fetch', fetcher);
@@ -191,6 +200,7 @@ describe('서버 DTO와 앱 모델 변환', () => {
             path: '실험/sample.csv',
             active_version_id: null,
             last_sequence: 4,
+            source_state: 'deleted',
           },
           versions: [
             { id: 7, sha256: 'abc', created_at: '2026-01-01T00:00:00Z', available: false },
@@ -220,6 +230,7 @@ describe('서버 DTO와 앱 모델 변환', () => {
         path: '실험/sample.csv',
         activeVersionId: null,
         lastSequence: 4,
+        sourceState: 'deleted',
       },
       versions: [{ id: 7, sha256: 'abc', createdAt: '2026-01-01T00:00:00Z', available: false }],
       events: [

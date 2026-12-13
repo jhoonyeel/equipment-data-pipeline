@@ -63,9 +63,13 @@ export function FileDetails({ fileId, selectedEquipment, csrf }: FileDetailsProp
                   </p>
                 </div>
               </div>
-              {detail.data.file.activeVersionId === null && (
+              {detail.data.file.sourceState === 'deleted' && (
                 <span className="badge bg-danger-4 text-danger-1">삭제됨</span>
               )}
+              {detail.data.file.sourceState === 'unknown' &&
+                detail.data.file.activeVersionId === null && (
+                  <span className="badge bg-surface-3 text-ink-3">상태 미확인</span>
+                )}
             </div>
             <div className="flex gap-roomy border-b border-surface-4 px-5">
               <button

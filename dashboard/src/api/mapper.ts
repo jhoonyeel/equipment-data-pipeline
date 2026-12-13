@@ -43,6 +43,7 @@ export const mapFile = (dto: FileDto): FileItem => ({
   path: dto.path,
   activeVersionId: dto.active_version_id,
   lastSequence: dto.last_sequence,
+  sourceState: dto.source_state,
 });
 
 export const mapVersion = (dto: VersionDto): Version => ({

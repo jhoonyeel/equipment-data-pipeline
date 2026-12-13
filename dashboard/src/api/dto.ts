@@ -25,6 +25,7 @@ export type FileDto = {
   path: string;
   active_version_id: number | null;
   last_sequence: number;
+  source_state: 'present' | 'deleted' | 'unknown';
 };
 
 export type VersionDto = {
