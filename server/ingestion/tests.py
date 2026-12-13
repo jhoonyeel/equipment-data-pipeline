@@ -11,18 +11,57 @@ from unittest.mock import patch
 from celery.exceptions import Retry
 from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import IntegrityError, close_old_connections, transaction
 from django.db import OperationalError as DatabaseError
-from django.db import close_old_connections
 from django.test import (
     TestCase,
     TransactionTestCase,
     override_settings,
     skipUnlessDBFeature,
 )
+from django.utils import timezone
 from kombu.exceptions import OperationalError
 
 from .models import EquipmentFile, FileEvent, FileVersion, Job, SkippedSequence
-from .tasks import cleanup_completed_incoming_files, recover_pending_jobs, store_job
+from .tasks import (
+    cleanup_completed_incoming_files,
+    recover_pending_jobs,
+    store_job,
+)
+
+
+class ProcessingConstraintTests(TestCase):
+    def test_processing_requires_attempt_and_progress(self):
+        """처리 중인 작업은 시도 ID와 진행 시각이 모두 필요하다."""
+        job = Job.objects.create(
+            equipment_id="eqA",
+            relative_path="constraint.csv",
+            sequence=1,
+            sha256=hashlib.sha256(b"data").hexdigest(),
+            state=Job.State.READY,
+        )
+        for attempt_id, progress_at in (
+            (None, None),
+            (uuid.uuid4(), None),
+            (None, timezone.now()),
+        ):
+            with (
+                self.subTest(attempt_id=attempt_id, progress_at=progress_at),
+                self.assertRaises(IntegrityError),
+                transaction.atomic(),
+            ):
+                Job.objects.filter(pk=job.pk).update(
+                    state=Job.State.PROCESSING,
+                    attempt_id=attempt_id,
+                    progress_at=progress_at,
+                )
+        Job.objects.filter(pk=job.pk).update(
+            state=Job.State.PROCESSING,
+            attempt_id=uuid.uuid4(),
+            progress_at=timezone.now(),
+        )
+        job.refresh_from_db()
+        self.assertEqual(job.state, Job.State.PROCESSING)
 
 
 class StoreJobCleanupTests(TestCase):
@@ -98,6 +137,10 @@ class PeriodicCleanupTests(TestCase):
                     sequence=1,
                     sha256=hashlib.sha256(b"data").hexdigest(),
                     state=state,
+                    attempt_id=uuid.uuid4() if state == Job.State.PROCESSING else None,
+                    progress_at=timezone.now()
+                    if state == Job.State.PROCESSING
+                    else None,
                 )
                 jobs[state] = job
                 path = incoming / str(job.id)
@@ -608,6 +651,8 @@ class OrderedRecoveryTests(TestCase):
                 sequence=1,
                 sha256=hashlib.sha256(b"B").hexdigest(),
                 state=Job.State.PROCESSING,
+                attempt_id=uuid.uuid4(),
+                progress_at=timezone.now(),
             )
             successor = Job.objects.create(
                 equipment_id="eqA",

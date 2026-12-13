@@ -53,6 +53,15 @@ class Job(models.Model):
         blank=True,
     )
 
+    class Meta:
+        constraints = [  # noqa: RUF012 - Django 모델 제약 선언
+            models.CheckConstraint(
+                condition=~models.Q(state="processing")
+                | models.Q(attempt_id__isnull=False, progress_at__isnull=False),
+                name="processing_requires_attempt_and_progress",
+            )
+        ]
+
 
 class FileVersion(models.Model):
     job = models.OneToOneField(Job, on_delete=models.PROTECT, related_name="version")
