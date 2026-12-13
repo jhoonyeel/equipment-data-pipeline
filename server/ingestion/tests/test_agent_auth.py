@@ -1,10 +1,12 @@
 import hashlib
 import json
 import uuid
+from unittest.mock import patch
 
 from django.test import TestCase, override_settings
 
 from ..models import AgentIncident, EquipmentFile, Job
+from ..tasks import store_job
 
 
 @override_settings(AGENT_CREDENTIALS={"eqA": "key-a", "eqB": "key-b"})
@@ -35,4 +37,10 @@ class AgentAuthenticationTests(TestCase):
             ("/api/incidents/", {"id": str(uuid.uuid4()), "equipment": "eqB", "path": "new.csv", "kind": "capture_failure", "detail": "failed"}),
         ):
             self.assertEqual(self.client.post(endpoint, data=json.dumps(body), content_type="application/json", **self.a).status_code, 403)
+        with patch.object(store_job, "delay") as enqueue:
+            response = self.client.post("/api/file-events/", data=json.dumps({"id": str(self.job.id), "equipment": "eqA", "path": "new.csv", "sequence": 1, "kind": "delete"}), content_type="application/json", **self.a)
+            self.assertEqual(response.status_code, 409)
+            enqueue.assert_not_called()
+        headers = {**self.a, "HTTP_X_JOB_ID": str(self.job.id), "HTTP_X_RELATIVE_PATH": "new.csv", "HTTP_X_SEQUENCE": "1", "HTTP_X_SHA256": hashlib.sha256(b"data").hexdigest()}
+        self.assertEqual(self.client.post("/api/jobs/", **headers).status_code, 409)
         self.assertEqual((Job.objects.count(), EquipmentFile.objects.count(), AgentIncident.objects.count()), before)

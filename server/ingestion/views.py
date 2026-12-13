@@ -270,6 +270,7 @@ def submit_deletion(request):
                 sequence,
                 kind,
             ):
+                transaction.set_rollback(True)
                 return JsonResponse(
                     {"error": "기존 작업 정보와 일치하지 않습니다."}, status=409
                 )
@@ -556,6 +557,13 @@ def submit(request):
             job.delete()
             return JsonResponse(
                 {"error": "이미 사용된 파일 순서 번호입니다."}, status=409
+            )
+        if not created and (
+            job.equipment_id, job.relative_path, job.sequence, job.sha256, job.event_kind
+        ) != (equipment, relative, sequence, expected, event_kind):
+            transaction.set_rollback(True)
+            return JsonResponse(
+                {"error": "같은 작업 ID의 기존 정보와 일치하지 않습니다."}, status=409
             )
         retry_receiving = (
             not created
