@@ -24,13 +24,22 @@ def main():
         parser.error("장비 폴더가 없습니다.")
     try:
         keys = json.loads(os.environ["AGENT_CREDENTIALS"]) if "AGENT_CREDENTIALS" in os.environ else DEMO_KEYS
-        if not isinstance(keys, dict) or any(not isinstance(keys.get(p.name), str) or not keys[p.name] for p in devices):
-            raise ValueError("모든 장비의 인증 키가 필요합니다")
+        if not isinstance(keys, dict):
+            raise ValueError("장비 ID와 키의 JSON 객체가 필요합니다")
     except (ValueError, TypeError) as exc:
         parser.error(f"AGENT_CREDENTIALS 설정 오류: {exc}")
+    eligible = []
+    for device in devices:
+        if not isinstance(keys.get(device.name), str) or not keys[device.name]:
+            print(f"Agent 시작 제외: {device.name} (인증 키 없음)", file=sys.stderr, flush=True)
+        else:
+            eligible.append(device)
+    if not eligible:
+        print("시작할 수 있는 장비가 없습니다.", file=sys.stderr, flush=True)
+        return 1
     processes = []
     try:
-        for device in devices:
+        for device in eligible:
             env = os.environ.copy()
             env["AGENT_API_KEY"] = keys[device.name]
             command = [sys.executable, str(Path(__file__).with_name("agent.py")), "--root", str(device), "--equipment", device.name, "--watch", "--state-dir", str(args.state_dir / device.name), "--server", args.server]

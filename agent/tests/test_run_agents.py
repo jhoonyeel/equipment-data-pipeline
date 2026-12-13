@@ -1,3 +1,4 @@
+import io
 import os
 from pathlib import Path
 import sys
@@ -36,9 +37,22 @@ class RunAgentsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / 'unknown').mkdir()
             with patch.object(sys, 'argv', ['run_agents', '--root', tmp]), patch.dict(os.environ, {}, clear=True), patch('run_agents.subprocess.Popen') as popen:
-                with self.assertRaises(SystemExit):
-                    run_agents.main()
+                self.assertEqual(run_agents.main(), 1)
                 popen.assert_not_called()
+
+    def test_missing_key_skips_only_unregistered_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'eqA').mkdir()
+            (Path(tmp) / 'eqE').mkdir()
+            child = MagicMock()
+            child.poll.return_value = None
+            errors = io.StringIO()
+            with patch.object(sys, 'argv', ['run_agents', '--root', tmp]), patch.dict(os.environ, {}, clear=True), patch('run_agents.subprocess.Popen', return_value=child) as popen, patch('run_agents.time.sleep', side_effect=KeyboardInterrupt), patch('sys.stderr', errors):
+                self.assertEqual(run_agents.main(), 0)
+            self.assertEqual(popen.call_count, 1)
+            self.assertIn('eqA', popen.call_args.args[0])
+            self.assertIn('eqE (인증 키 없음)', errors.getvalue())
+            child.terminate.assert_called_once()
 
     def test_failed_child_stops_other_agents(self):
         with tempfile.TemporaryDirectory() as tmp:
