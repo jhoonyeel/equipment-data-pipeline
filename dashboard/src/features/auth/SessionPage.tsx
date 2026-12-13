@@ -18,13 +18,13 @@ export function SessionPage() {
 
   if (session.isPending)
     return (
-      <div className="grid min-h-screen place-items-center bg-surface-3 p-roomy">
+      <div className="grid place-items-center bg-surface-3 p-roomy">
         로그인 상태 확인 중…
       </div>
     );
   if (session.isError)
     return (
-      <div className="grid min-h-screen place-items-center bg-surface-3 p-roomy">
+      <div className="grid place-items-center bg-surface-3 p-roomy">
         <div className="notice">서버에 연결할 수 없습니다. 새로고침해 주세요.</div>
       </div>
     );

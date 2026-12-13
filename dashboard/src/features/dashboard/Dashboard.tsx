@@ -49,7 +49,7 @@ export function Dashboard({ session, onLogout }: DashboardProps) {
   };
 
   return (
-    <div className="grid min-h-screen grid-cols-[230px_minmax(0,1fr)] max-[650px]:block">
+    <div className="grid grid-cols-[230px_minmax(0,1fr)] max-[650px]:block">
       <aside className="flex flex-col gap-8 bg-brand-1 p-roomy text-[#d9eae4] max-[650px]:block max-[650px]:px-5 max-[650px]:py-3.5">
         <div className="flex items-center gap-2.5 text-section font-bold tracking-[-0.04em] text-white">
           <span className="grid size-[34px] place-items-center rounded-[9px] bg-white/13">

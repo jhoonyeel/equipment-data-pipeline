@@ -22,7 +22,7 @@ export function Login({ onLogin }: LoginProps) {
   };
 
   return (
-    <div className="grid min-h-screen place-items-center bg-surface-3 p-roomy">
+    <div className="grid place-items-center bg-surface-3 p-roomy">
       <form
         className="w-full max-w-[400px] rounded-2xl border border-surface-4 bg-surface-1 p-8"
         onSubmit={handleSubmit}
