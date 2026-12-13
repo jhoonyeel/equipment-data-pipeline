@@ -12,7 +12,8 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from .models import EquipmentFile, FileEvent, FileVersion, Job
+from .models import AgentIncident, EquipmentFile, FileEvent, FileVersion, Job
+from .recovery_files import has_server_copy
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,14 @@ def store_job(self, job_id):
                 job.state = Job.State.FAILED
                 job.error = "이미 반영된 순서 번호를 다른 작업에서 사용했습니다."
                 job.save(update_fields=["state", "error"])
+                return
+            if job.kind == "delete":
+                FileEvent.objects.get_or_create(job=job, defaults={"kind": "deleted"})
+                equipment_file.active_version = None
+                equipment_file.last_sequence = job.sequence
+                equipment_file.save(update_fields=["active_version", "last_sequence"])
+                job.state = Job.State.COMPLETE
+                job.save(update_fields=["state"])
                 return
             successor_exists = Job.objects.filter(
                 equipment_id=job.equipment_id,
@@ -150,7 +159,23 @@ def store_job(self, job_id):
             job.failure_count += 1
             job.error = str(exc)
             job.attempt_id = None
-            job.state = Job.State.FAILED if missing_source else Job.State.RETRYING
+            removed = (
+                missing_source
+                and not has_server_copy(job_id, job)
+                and AgentIncident.objects.filter(
+                    job_id=job.id, kind="snapshot_removed"
+                ).exists()
+            )
+            if removed:
+                job.state = Job.State.LOST
+                job.error = (
+                    "Agent와 서버에 복구 가능한 사본이 없어 수집 내용이 손실됐습니다."
+                )
+                AgentIncident.objects.filter(
+                    job_id=job.id, kind="snapshot_removed"
+                ).update(confirmed_loss=True)
+            else:
+                job.state = Job.State.FAILED if missing_source else Job.State.RETRYING
             job.save(update_fields=["state", "attempt_id", "error", "failure_count"])
         if missing_source:
             raise

@@ -29,6 +29,7 @@ class Job(models.Model):
         RETRYING = "retrying"
         COMPLETE = "complete"
         FAILED = "failed"
+        LOST = "lost"
         SKIPPED = "skipped"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -36,6 +37,7 @@ class Job(models.Model):
     relative_path = models.TextField()
     sequence = models.PositiveBigIntegerField()
     sha256 = models.CharField(max_length=64)
+    kind = models.CharField(max_length=16, default="content")
     state = models.CharField(
         max_length=16, choices=State.choices, default=State.RECEIVING
     )
@@ -92,3 +94,14 @@ class SkippedSequence(models.Model):
                 fields=["equipment_file", "sequence"], name="unique_skipped_sequence"
             )
         ]
+
+
+class AgentIncident(models.Model):
+    id = models.UUIDField(primary_key=True, editable=False)
+    equipment_id = models.CharField(max_length=100)
+    relative_path = models.TextField()
+    kind = models.CharField(max_length=32)
+    detail = models.TextField()
+    job_id = models.UUIDField(null=True, blank=True)
+    confirmed_loss = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
