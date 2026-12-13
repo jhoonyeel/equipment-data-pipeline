@@ -1,6 +1,6 @@
 # 파일 수집의 역할과 자원 사용
 
-이 문서는 Django·Redis·Celery Worker가 파일 수집에서 맡는 역할과 비동기 처리의 의도를 이해하기 위한 설명이다. [시스템 설계](design.md)는 합의된 구조를, 이 문서는 그 구조를 이해하는 데 필요한 개념과 현재 구현의 범위를 설명한다.
+이 문서는 Django·Redis·Celery Worker가 파일 수집에서 맡는 역할과 비동기 처리의 의도를 이해하기 위한 설명이다. [시스템 구성과 흐름](architecture.md)은 전체 구조를, 이 문서는 수집 과정의 개념과 현재 구현의 범위를 설명한다.
 
 ## Django, Redis, Celery Worker
 
