@@ -22,6 +22,9 @@ DATABASES = {
 }
 CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", "redis://redis:6379/0")
 STORAGE_RETRY_DELAY_SECONDS = int(os.environ.get("STORAGE_RETRY_DELAY_SECONDS", "30"))
+JOB_RECOVERY_INTERVAL_SECONDS = int(
+    os.environ.get("JOB_RECOVERY_INTERVAL_SECONDS", "30")
+)
 TEMP_CLEANUP_INTERVAL_SECONDS = int(
     os.environ.get("TEMP_CLEANUP_INTERVAL_SECONDS", "3600")
 )
@@ -29,10 +32,14 @@ TEMP_CLEANUP_MIN_AGE_SECONDS = int(
     os.environ.get("TEMP_CLEANUP_MIN_AGE_SECONDS", "3600")
 )
 CELERY_BEAT_SCHEDULE = {
+    "recover-pending-jobs": {
+        "task": "ingestion.tasks.recover_pending_jobs",
+        "schedule": JOB_RECOVERY_INTERVAL_SECONDS,
+    },
     "cleanup-completed-incoming-files": {
         "task": "ingestion.tasks.cleanup_completed_incoming_files",
         "schedule": TEMP_CLEANUP_INTERVAL_SECONDS,
-    }
+    },
 }
 AGENT_API_KEY = os.environ.get("AGENT_API_KEY", "local-agent-key")
 DATA_ROOT = Path(os.environ.get("DATA_ROOT", "/data"))

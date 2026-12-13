@@ -8,6 +8,10 @@ class EquipmentFile(models.Model):
 
     equipment_id = models.CharField(max_length=100)
     relative_path = models.TextField()
+    last_sequence = models.PositiveBigIntegerField(default=0)
+    active_version = models.ForeignKey(
+        "FileVersion", on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
 
     class Meta:
         constraints = [  # noqa: RUF012 - Django 모델 제약 선언

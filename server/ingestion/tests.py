@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 from celery.exceptions import Retry
 from django.conf import settings
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import OperationalError as DatabaseError
 from django.db import close_old_connections
 from django.test import (
     TestCase,
@@ -17,9 +19,10 @@ from django.test import (
     override_settings,
     skipUnlessDBFeature,
 )
+from kombu.exceptions import OperationalError
 
-from .models import FileEvent, FileVersion, Job
-from .tasks import cleanup_completed_incoming_files, store_job
+from .models import EquipmentFile, FileEvent, FileVersion, Job
+from .tasks import cleanup_completed_incoming_files, recover_pending_jobs, store_job
 
 
 class StoreJobCleanupTests(TestCase):
@@ -286,6 +289,11 @@ class VersionDeduplicationTests(TestCase):
             self.assertEqual(FileVersion.objects.count(), 2)
             self.assertEqual(FileEvent.objects.count(), 3)
             self.assertEqual(jobs[0].resolved_version_id, jobs[2].resolved_version_id)
+            file_state = EquipmentFile.objects.get(
+                equipment_id="eqA", relative_path="result.csv"
+            )
+            self.assertEqual(file_state.last_sequence, 3)
+            self.assertEqual(file_state.active_version_id, jobs[2].resolved_version_id)
             self.assertNotEqual(
                 jobs[0].resolved_version_id, jobs[1].resolved_version_id
             )
@@ -390,9 +398,123 @@ class ConcurrentVersionDeduplicationTests(TransactionTestCase):
                 for future in futures:
                     future.result(timeout=20)
 
+            # 2번이 먼저 실행되어 대기했다면 복구 작업이 다시 실행한다.
+            store_job.run(str(jobs[1].id))
+
             for job in jobs:
                 job.refresh_from_db()
                 self.assertEqual(job.state, Job.State.COMPLETE)
             self.assertEqual(FileVersion.objects.count(), 1)
             self.assertEqual(FileEvent.objects.count(), 2)
             self.assertEqual(jobs[0].resolved_version_id, jobs[1].resolved_version_id)
+
+
+class OrderedRecoveryTests(TestCase):
+    def test_database_failure_after_file_write_can_retry(self):
+        """최종 파일 기록 뒤 DB가 실패해도 작업을 다시 처리할 수 있다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            job = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="db.csv",
+                sequence=1,
+                sha256=hashlib.sha256(b"data").hexdigest(),
+                state=Job.State.READY,
+            )
+            incoming = Path(directory) / "incoming" / str(job.id)
+            incoming.parent.mkdir()
+            incoming.write_bytes(b"data")
+            with (
+                patch(
+                    "ingestion.tasks.FileEvent.objects.get_or_create",
+                    side_effect=DatabaseError("DB 중단"),
+                ),
+                self.assertRaises(DatabaseError),
+            ):
+                store_job.run(str(job.id))
+            job.refresh_from_db()
+            self.assertEqual(job.state, Job.State.READY)
+            self.assertEqual(FileVersion.objects.count(), 0)
+            self.assertTrue(incoming.exists())
+            store_job.run(str(job.id))
+            job.refresh_from_db()
+            self.assertEqual(job.state, Job.State.COMPLETE)
+            self.assertEqual(FileVersion.objects.count(), 1)
+
+    def test_broker_failure_keeps_received_job_ready(self):
+        """큐 등록 실패 시에도 접수된 파일과 준비 상태를 복구에 사용할 수 있다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            job_id = uuid.uuid4()
+            with (
+                patch.object(
+                    store_job, "delay", side_effect=OperationalError("연결 실패")
+                ),
+                self.assertLogs("ingestion.views", level="WARNING"),
+            ):
+                response = self.client.post(
+                    "/api/jobs/",
+                    {"file": SimpleUploadedFile("snapshot", b"data")},
+                    HTTP_HOST="localhost",
+                    HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                    HTTP_X_JOB_ID=str(job_id),
+                    HTTP_X_EQUIPMENT_ID="eqA",
+                    HTTP_X_RELATIVE_PATH="broker.csv",
+                    HTTP_X_SEQUENCE="1",
+                    HTTP_X_SHA256=hashlib.sha256(b"data").hexdigest(),
+                )
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(Job.objects.get(pk=job_id).state, Job.State.READY)
+            self.assertEqual(
+                (Path(directory) / "incoming" / str(job_id)).read_bytes(), b"data"
+            )
+            with patch.object(store_job, "delay") as enqueue:
+                recover_pending_jobs.run()
+            enqueue.assert_called_once_with(str(job_id))
+
+    def test_later_job_waits_then_updates_active_version(self):
+        """C가 먼저 실행돼도 B가 반영된 다음에 활성 버전이 된다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            incoming = Path(directory) / "incoming"
+            incoming.mkdir()
+            jobs = []
+            for sequence, content in ((1, b"A"), (2, b"B"), (3, b"C")):
+                job = Job.objects.create(
+                    equipment_id="eqA",
+                    relative_path="ordered.csv",
+                    sequence=sequence,
+                    sha256=hashlib.sha256(content).hexdigest(),
+                    state=Job.State.READY,
+                )
+                (incoming / str(job.id)).write_bytes(content)
+                jobs.append(job)
+            store_job.run(str(jobs[0].id))
+            store_job.run(str(jobs[2].id))
+            jobs[2].refresh_from_db()
+            self.assertEqual(jobs[2].state, Job.State.READY)
+            file_state = EquipmentFile.objects.get(
+                equipment_id="eqA", relative_path="ordered.csv"
+            )
+            self.assertEqual(file_state.last_sequence, 1)
+            with patch.object(store_job, "delay") as enqueue:
+                recover_pending_jobs.run()
+            self.assertEqual(
+                {call.args[0] for call in enqueue.call_args_list},
+                {str(jobs[1].id), str(jobs[2].id)},
+            )
+            store_job.run(str(jobs[1].id))
+            store_job.run(str(jobs[2].id))
+            file_state.refresh_from_db()
+            jobs[2].refresh_from_db()
+            self.assertEqual(file_state.last_sequence, 3)
+            self.assertEqual(file_state.active_version_id, jobs[2].resolved_version_id)
+            store_job.run(str(jobs[1].id))
+            file_state.refresh_from_db()
+            self.assertEqual(file_state.active_version_id, jobs[2].resolved_version_id)

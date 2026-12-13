@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 import re
 from pathlib import PurePosixPath
 from urllib.parse import unquote
@@ -9,9 +10,12 @@ from django.conf import settings
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
+from kombu.exceptions import OperationalError
 
 from .models import Job
 from .tasks import store_job
+
+logger = logging.getLogger(__name__)
 
 
 def authorized(request):
@@ -100,7 +104,13 @@ def submit(request):
         Job.objects.filter(pk=job.pk).update(state=Job.State.FAILED, error=str(exc))
         return JsonResponse({"error": "파일 수신에 실패했습니다."}, status=400)
     Job.objects.filter(pk=job.pk).update(state=Job.State.READY)
-    store_job.delay(str(job.id))
+    try:
+        store_job.delay(str(job.id))
+    except OperationalError:
+        # DB의 준비 상태를 남겨 두면 Broker 복구 후 스케줄러가 재등록한다.
+        logger.warning(
+            "작업을 큐에 등록하지 못했습니다. 작업 ID: %s", job.id, exc_info=True
+        )
     job.refresh_from_db()
     return job_response(job, 202)
 
