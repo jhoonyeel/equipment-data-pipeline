@@ -47,6 +47,7 @@ Git은 빈 디렉토리를 추적하지 않으므로 구현 파일이 추가되�
 - [원본 과제 명세](docs/references/ASSIGNMENT.md)
 - [도메인 맥락](docs/domain-context.md)
 - [수집·관리 시나리오 초안](docs/scenarios.md)
+- [요구사항 초안](docs/requirements.md)
 - [검증 시나리오 초안](docs/verification-scenarios.md)
 - [설계 결정과 논의 기록](docs/design-decisions.md)
 - [작업 지침](AGENTS.md)
