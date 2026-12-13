@@ -5,8 +5,8 @@
 작업을 시작할 때 필요한 범위에서 다음 문서를 확인한다.
 
 - `docs/references/ASSIGNMENT.md`: 원본 과제 명세
-- `docs/domain-context.md`: 도메인 배경과 명세에 대한 해석
-- `docs/design-decisions.md`: 합의한 설계 방향과 검토 중인 후보
+- `docs/assignment-interpretation.md`: 과제 배경과 요구사항에 대한 해석
+- `docs/sdd/design-decisions.md`: 합의한 설계 방향과 검토 중인 후보
 
 원본 명세를 임의로 수정하지 않는다.
 문서가 충돌하면 원본 명세를 우선한다.

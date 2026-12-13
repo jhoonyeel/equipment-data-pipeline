@@ -9,7 +9,7 @@ services:
       POSTGRES_INITDB_ARGS: "--auth-local=scram-sha-256 --auth-host=scram-sha-256"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./server/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./infra/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U equipment -d equipment"]
       interval: 2s
@@ -21,7 +21,7 @@ services:
     environment:
       REDISCLI_AUTH: local-redis-password
     volumes:
-      - ./server/redis/redis.conf:/etc/redis/redis.conf:ro
+      - ./infra/redis/redis.conf:/etc/redis/redis.conf:ro
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
