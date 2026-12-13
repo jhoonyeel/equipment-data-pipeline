@@ -31,6 +31,8 @@ test('잘못된 로그인은 거부하고 올바른 계정은 대시보드에 �
   await page.getByLabel('비밀번호').fill('local-dashboard-password');
   await page.getByRole('button', { name: '로그인' }).click();
   await expect(page.getByRole('heading', { name: '장비 데이터 관리' })).toBeVisible();
+  await page.getByRole('button', { name: '로그아웃' }).click();
+  await expect(page.getByRole('heading', { name: '운영자 로그인' })).toBeVisible();
 });
 
 test('Agent가 수집한 파일을 탐색하고 삭제 이력에서 이전 버전을 복원한다', async ({ page }) => {

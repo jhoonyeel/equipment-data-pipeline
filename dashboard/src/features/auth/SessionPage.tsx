@@ -8,7 +8,7 @@ export function SessionPage() {
   const session = useQuery(dashboardQueries.session());
 
   const handleLogout = () => {
-    qc.clear();
+    qc.removeQueries({ predicate: (query) => query.queryKey[0] !== queryKeys.session[0] });
     qc.setQueryData(queryKeys.session, null);
   };
 
