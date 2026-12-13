@@ -6,15 +6,40 @@
 
 ## 실행
 
+저장소를 내려받은 뒤 프로젝트 루트에서 실행합니다.
+
 ```bash
 git clone https://github.com/jhoonyeel/equipment-data-pipeline.git
-
 cd equipment-data-pipeline
-
-cp -a fixtures/T_drive ./T_drive  # 실행용 데이터 준비
-
-docker compose up -d --build
 ```
+
+### 시연 시작 전 초기화
+
+매번 같은 샘플과 빈 수집 이력에서 시연하려면 아래 순서로 준비합니다. 최초 실행에도 같은 순서를 사용할 수 있습니다.
+
+**이 작업은 기존 실행용 `T_drive/`, Agent의 로컬 상태와 미전송 사본, 현재 Compose 프로젝트의 DB·서버 저장 파일을 모두 삭제합니다.** 보존할 데이터가 있다면 먼저 백업하세요. 원본 샘플 `fixtures/T_drive/`는 삭제하거나 수정하지 않습니다.
+
+1. `장비별 Agent 실행` 명령을 실행한 터미널과 별도로 실행한 Agent를 모두 `Ctrl+C`로 종료합니다. Agent가 실행 중이면 초기화하지 마세요.
+2. 프로젝트 루트에서 서버와 Compose 볼륨을 제거합니다. 명령이 실패하면 다음 단계로 진행하지 말고 원인을 해결하세요.
+
+   ```bash
+   docker compose down -v
+   ```
+
+3. 실행용 데이터와 Agent 상태를 삭제하고 샘플을 다시 복사합니다.
+
+   ```bash
+   rm -rf -- T_drive .agent-state && cp -a fixtures/T_drive ./T_drive
+   ```
+
+   `.agent-state/`에는 장비별 SQLite 상태와 미전송 사본이 저장됩니다.
+4. 서버를 시작합니다. DB와 서버 파일 저장소가 새로 생성됩니다.
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+### 대시보드와 Agent 실행
 
 대시보드 실행:
 
@@ -32,9 +57,24 @@ npm run dev
 uv run --project agent python agent/run_agents.py --root T_drive
 ```
 
-시작할 때 `T_drive/` 바로 아래 장비 폴더마다 Agent를 실행합니다. 실행 중 추가된 장비 폴더는 재시작해야 반영되며, 기존 장비 내부의 새 폴더와 파일은 계속 감시합니다. Ctrl+C로 전체 Agent를 종료합니다. 심볼릭 링크는 장비 폴더로 취급하지 않습니다. 기본 인증은 eqA~eqD용이며 다른 장비나 키는 [Agent 인증 안내](docs/guides/agent-authentication.md)를 참고하세요.
+시작할 때 `T_drive/` 바로 아래 장비 폴더마다 Agent를 실행합니다. 실행 중 추가된 장비 폴더는 재시작해야 반영되며, 기존 장비 내부의 새 폴더와 파일은 계속 감시합니다.
 
-일괄 실행은 장비별 상태를 `.agent-state/devices/<장비명>/`에 보관합니다. 기존 단일 Agent가 `.agent-state/`에 남긴 미전송 작업은 자동으로 옮기지 않으므로, 기존 명령으로 해당 작업을 먼저 복구하세요.
+기본 시연 환경에는 `eqA`~`eqD`의 인증 키가 등록되어 있습니다. 장비 폴더의 수는 제한하지 않으며, 장비를 추가하려면 장비 ID와 서로 다른 인증 키를 서버와 Agent 실행 환경에 설정해야 합니다.
+
+키가 없는 장비는 터미널에 오류를 표시하고 시작하지 않습니다. 키가 있는 다른 장비는 계속 실행하며, 시작할 수 있는 장비가 하나도 없으면 실행 명령이 종료됩니다. 서버에 등록된 적도 수집 이력도 없는 장비는 대시보드에 표시되지 않습니다.
+
+예를 들어 `eqE`를 추가할 때는 기존 Agent를 종료하고, **기존 장비를 포함한 전체 인증 목록**을 설정한 뒤 프로젝트 루트에서 실행합니다.
+
+```bash
+# 예시 키는 실제 키로 교체합니다. 장비마다 서로 다른 키를 사용하세요.
+export AGENT_CREDENTIALS='{"eqA":"example-key-a","eqB":"example-key-b","eqC":"example-key-c","eqD":"example-key-d","eqE":"example-key-e"}'
+docker compose up -d --force-recreate server
+uv run --project agent python agent/run_agents.py --root T_drive
+```
+
+`AGENT_CREDENTIALS`는 기본 인증 목록 전체를 대체합니다. 서버와 Agent에 동일하게 설정해야 합니다.
+
+장비별 Agent는 각자의 상태를 `.agent-state/devices/<장비명>/`에 보관합니다. 기존 단일 Agent가 `.agent-state/`에 남긴 미전송 작업은 자동으로 옮기지 않으므로, 기존 명령으로 해당 작업을 먼저 복구하세요.
 
 파일 변경 시연 (별도 터미널에서 실행):
 
