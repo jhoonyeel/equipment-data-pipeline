@@ -8,6 +8,7 @@ import queue
 import sqlite3
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 from incidents import report_pending_incidents
@@ -72,14 +73,18 @@ class _Events(FileSystemEventHandler):
         self.watcher = watcher
 
     def on_created(self, event):
-        self.watcher.discover(event.src_path, event.is_directory)
+        self.watcher.discover(event.src_path, event.is_directory, created=True)
 
     def on_modified(self, event):
         if not event.is_directory:
             self.watcher.discover(event.src_path, False)
 
     def on_moved(self, event):
-        self.watcher.discover(event.dest_path, event.is_directory)
+        self.watcher.deleted(event.src_path, event.is_directory)
+        self.watcher.discover(event.dest_path, event.is_directory, created=True)
+
+    def on_deleted(self, event):
+        self.watcher.deleted(event.src_path, event.is_directory)
 
 
 class CollectionWatcher:
@@ -113,7 +118,7 @@ class CollectionWatcher:
         self.lock = threading.Lock()
         self.queued = set()
         self.processing = set()
-        self.dirty = set()
+        self.path_events = {}
         self.read_retries = {}
         self.read_retry_interval = float(
             os.environ.get("READ_RETRY_INTERVAL_SECONDS", "30")
@@ -131,14 +136,14 @@ class CollectionWatcher:
             os.environ.get("INITIAL_COLLECTION_TIMEOUT_SECONDS", "300")
         )
 
-    def discover(self, name, is_directory=False, initial=False):
+    def discover(self, name, is_directory=False, initial=False, created=False):
         path = Path(name)
         if is_directory:
             if path.is_symlink() or not path.is_dir():
                 return
             for child in path.rglob("*"):
                 if child.is_file():
-                    self.discover(child, initial=initial)
+                    self.discover(child, initial=initial, created=created)
             return
         try:
             resolved = path.resolve(strict=False)
@@ -152,11 +157,50 @@ class CollectionWatcher:
         with self.lock:
             if initial and not self.initial_finished:
                 self.initial_pending.add(relative)
-            if relative in self.processing:
-                self.dirty.add(relative)
-            elif relative not in self.queued:
-                self.queued.add(relative)
-                self.capture_queue.put(relative)
+            self._queue_event(relative, "create" if created else "capture")
+
+    def _queue_event(self, relative, kind):
+        events = self.path_events.setdefault(relative, deque())
+        if not events or events[-1] != kind:
+            events.append(kind)
+        if relative not in self.processing and relative not in self.queued:
+            self.queued.add(relative)
+            self.capture_queue.put(relative)
+
+    def deleted(self, name, is_directory=False):
+        try:
+            path = Path(name).resolve(strict=False)
+            if not path.is_relative_to(self.root) or path.is_relative_to(
+                self.state_dir
+            ):
+                return
+            relative = path.relative_to(self.root).as_posix()
+        except (OSError, ValueError):
+            return
+        if is_directory:
+            database = self.state_dir / "state.sqlite3"
+            known = []
+            if database.exists():
+                with sqlite3.connect(database) as db:
+                    if db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='observed'"
+                    ).fetchone():
+                        known = [
+                            row[0]
+                            for row in db.execute(
+                                "SELECT path FROM observed WHERE equipment=?",
+                                (self.equipment,),
+                            )
+                        ]
+            with self.lock:
+                known.extend(self.path_events)
+                for child in set(known):
+                    if child.startswith(relative + "/"):
+                        self._queue_event(child, "delete")
+            return
+        with self.lock:
+            self.read_retries.pop(relative, None)
+            self._queue_event(relative, "delete")
 
     def _record_failure(self, relative, error):
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -170,7 +214,7 @@ class CollectionWatcher:
             )
         logger.warning("파일 확보 실패: %s (%s)", relative, error)
 
-    def _capture(self, relative):
+    def _capture(self, relative, event_kind="auto"):
         for attempt in range(3):
             try:
                 unchanged, pending_job = _already_observed(
@@ -180,8 +224,11 @@ class CollectionWatcher:
                     with self.lock:
                         self.read_retries.pop(relative, None)
                     return pending_job, False, True
-                job_id = self.prepare(
-                    self.root, relative, self.equipment, self.state_dir
+                arguments = (self.root, relative, self.equipment, self.state_dir)
+                job_id = (
+                    self.prepare(*arguments)
+                    if event_kind == "auto"
+                    else self.prepare(*arguments, event_kind)
                 )
                 with self.lock:
                     self.read_retries.pop(relative, None)
@@ -238,8 +285,36 @@ class CollectionWatcher:
             with self.lock:
                 self.queued.discard(relative)
                 self.processing.add(relative)
+                kind = self.path_events[relative].popleft()
             try:
-                job_id, created, succeeded = self._capture(relative)
+                if kind == "delete":
+                    job_id = prepare_deletion_job(
+                        relative, self.equipment, self.state_dir
+                    )
+                    if job_id:
+                        self.send_queue.put(job_id)
+                    continue
+                if kind == "create" and (self.state_dir / "state.sqlite3").exists():
+                    with sqlite3.connect(self.state_dir / "state.sqlite3") as db:
+                        if db.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deleted_paths'"
+                        ).fetchone():
+                            db.execute(
+                                "DELETE FROM deleted_paths WHERE equipment=? AND path=?",
+                                (self.equipment, relative),
+                            )
+                job_id, created, succeeded = self._capture(
+                    relative, "created" if kind == "create" else "auto"
+                )
+                if kind == "create" and not succeeded:
+                    try:
+                        (self.root / relative).stat()
+                    except FileNotFoundError:
+                        observed_job = prepare_deletion_job(
+                            relative, self.equipment, self.state_dir, "create_missing"
+                        )
+                        if observed_job:
+                            self.send_queue.put(observed_job)
                 with self.lock:
                     if relative in self.initial_pending:
                         pending = created
@@ -265,11 +340,11 @@ class CollectionWatcher:
             finally:
                 with self.lock:
                     self.processing.discard(relative)
-                    if relative in self.dirty:
-                        self.dirty.discard(relative)
-                        if relative not in self.queued:
-                            self.queued.add(relative)
-                            self.capture_queue.put(relative)
+                    if self.path_events[relative]:
+                        self.queued.add(relative)
+                        self.capture_queue.put(relative)
+                    else:
+                        del self.path_events[relative]
                 self.capture_queue.task_done()
 
     def _send_worker(self):
@@ -401,7 +476,7 @@ class CollectionWatcher:
                         + " FROM jobs WHERE id=?",
                         (job_id,),
                     ).fetchone()
-                if (kind and kind[0] == "delete") or (
+                if (kind and kind[0] != "content") or (
                     self.state_dir / job_id
                 ).is_file():
                     self.send_queue.put(job_id)

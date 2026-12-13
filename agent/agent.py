@@ -49,7 +49,7 @@ def copy_snapshot(source: Path, destination: Path, *, max_bytes=None):
         raise
 
 
-def prepare_collection_job(root, relative, equipment, state_dir):
+def prepare_collection_job(root, relative, equipment, state_dir, event_kind="auto"):
     """파일 사본과 전송 작업 정보를 준비한다.
 
     1. 파일이 장비 디렉토리 안에 있는지 확인한다.
@@ -74,6 +74,11 @@ def prepare_collection_job(root, relative, equipment, state_dir):
             "CREATE TABLE IF NOT EXISTS observed (equipment TEXT, path TEXT, sha256 TEXT, job_id TEXT, PRIMARY KEY(equipment, path))"
         )
         db.execute("BEGIN IMMEDIATE")
+        job_columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+        if "event_kind" not in job_columns:
+            db.execute(
+                "ALTER TABLE jobs ADD COLUMN event_kind TEXT NOT NULL DEFAULT 'auto'"
+            )
         columns = {row[1] for row in db.execute("PRAGMA table_info(observed)")}
         for column in ("source_size", "source_mtime_ns", "source_ino"):
             if column not in columns:
@@ -109,12 +114,26 @@ def prepare_collection_job(root, relative, equipment, state_dir):
                     (equipment, relative, sequence),
                 )
                 db.execute(
-                    "INSERT INTO jobs (id, equipment, path, sequence, sha256) VALUES (?, ?, ?, ?, ?)",
-                    (job_id, equipment, relative, sequence, digest.hexdigest()),
+                    "INSERT INTO jobs (id, equipment, path, sequence, sha256, event_kind) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        job_id,
+                        equipment,
+                        relative,
+                        sequence,
+                        digest.hexdigest(),
+                        event_kind,
+                    ),
                 )
                 db.execute(
                     "INSERT INTO observed (equipment, path, sha256, job_id, source_size, source_mtime_ns, source_ino) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(equipment, path) DO UPDATE SET sha256=excluded.sha256, job_id=excluded.job_id, source_size=excluded.source_size, source_mtime_ns=excluded.source_mtime_ns, source_ino=excluded.source_ino",
                     (equipment, relative, digest.hexdigest(), job_id, *fingerprint),
+                )
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS deleted_paths (equipment TEXT, path TEXT, PRIMARY KEY(equipment, path))"
+                )
+                db.execute(
+                    "DELETE FROM deleted_paths WHERE equipment=? AND path=?",
+                    (equipment, relative),
                 )
                 db.commit()
         except Exception:
@@ -130,19 +149,34 @@ def prepare_collection_job(root, relative, equipment, state_dir):
     return job_id
 
 
-def prepare_deletion_job(relative, equipment, state_dir):
-    """기존 파일의 삭제를 같은 파일별 순서에 기록한다."""
+def prepare_deletion_job(relative, equipment, state_dir, kind="delete"):
+    """내용을 확보하지 못한 생성 또는 삭제를 파일별 순서에 기록한다."""
+    if kind not in ("delete", "create_missing"):
+        raise ValueError("파일 이벤트 종류가 올바르지 않습니다.")
     with sqlite3.connect(state_dir / "state.sqlite3") as db:
         db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS sequences (equipment TEXT, path TEXT, value INTEGER, PRIMARY KEY(equipment, path))"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, equipment TEXT, path TEXT, sequence INTEGER, sha256 TEXT)"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS observed (equipment TEXT, path TEXT, sha256 TEXT, job_id TEXT, PRIMARY KEY(equipment, path))"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS deleted_paths (equipment TEXT, path TEXT, PRIMARY KEY(equipment, path))"
+        )
         columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
         if "kind" not in columns:
             db.execute(
                 "ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'content'"
             )
-        observed = db.execute(
-            "SELECT 1 FROM observed WHERE equipment=? AND path=?", (equipment, relative)
+        deleted = db.execute(
+            "SELECT 1 FROM deleted_paths WHERE equipment=? AND path=?",
+            (equipment, relative),
         ).fetchone()
-        if not observed:
+        if deleted and kind == "delete":
             return None
         row = db.execute(
             "SELECT value FROM sequences WHERE equipment=? AND path=?",
@@ -151,16 +185,19 @@ def prepare_deletion_job(relative, equipment, state_dir):
         sequence = (row[0] if row else 0) + 1
         job_id = str(uuid.uuid4())
         db.execute(
-            "UPDATE sequences SET value=? WHERE equipment=? AND path=?",
-            (sequence, equipment, relative),
+            "INSERT INTO sequences VALUES (?, ?, ?) ON CONFLICT(equipment, path) DO UPDATE SET value=excluded.value",
+            (equipment, relative, sequence),
         )
         db.execute(
             "INSERT INTO jobs (id,equipment,path,sequence,sha256,kind) VALUES (?,?,?,?,?,?)",
-            (job_id, equipment, relative, sequence, "", "delete"),
+            (job_id, equipment, relative, sequence, "", kind),
         )
-        db.execute(
-            "DELETE FROM observed WHERE equipment=? AND path=?", (equipment, relative)
-        )
+        if kind == "delete":
+            db.execute(
+                "DELETE FROM observed WHERE equipment=? AND path=?",
+                (equipment, relative),
+            )
+            db.execute("INSERT INTO deleted_paths VALUES (?, ?)", (equipment, relative))
         return job_id
 
 
@@ -182,12 +219,13 @@ def _send(job_id, state_dir, server, key, interval):
         row = db.execute(
             "SELECT equipment, path, sequence, sha256"
             + (", kind" if "kind" in columns else ", 'content'")
+            + (", event_kind" if "event_kind" in columns else ", 'auto'")
             + " FROM jobs WHERE id=?",
             (job_id,),
         ).fetchone()
     if not row:
         raise ValueError("로컬 작업 기록에서 해당 작업을 찾을 수 없습니다.")
-    equipment, relative, sequence, sha256, kind = row
+    equipment, relative, sequence, sha256, kind, event_kind = row
     headers = {
         "X-Agent-Key": key,
         "X-Job-Id": job_id,
@@ -195,21 +233,23 @@ def _send(job_id, state_dir, server, key, interval):
         "X-Relative-Path": quote(relative, safe="/"),
         "X-Sequence": str(sequence),
         "X-SHA256": sha256,
+        "X-Event-Kind": event_kind,
     }
     while True:
         if kind == "content" and not (state_dir / job_id).is_file():
             # 서버에 사본이나 완료 결과가 남았는지 먼저 확인한다.
             break
         try:
-            if kind == "delete":
+            if kind != "content":
                 response = requests.post(
-                    f"{server}/api/deletions/",
+                    f"{server}/api/file-events/",
                     headers={"X-Agent-Key": key},
                     json={
                         "id": job_id,
                         "equipment": equipment,
                         "path": relative,
                         "sequence": sequence,
+                        "kind": kind,
                     },
                     timeout=30,
                 )
@@ -283,7 +323,7 @@ def _send(job_id, state_dir, server, key, interval):
                     (equipment, relative, missing_sequence),
                 ).fetchone()
             if previous and (
-                previous[1] == "delete" or (state_dir / previous[0]).is_file()
+                previous[1] != "content" or (state_dir / previous[0]).is_file()
             ):
                 try:
                     send(previous[0], state_dir, server, key, interval)
@@ -418,7 +458,7 @@ def main():
                 + " FROM jobs WHERE id=?",
                 (job_id,),
             ).fetchone()
-        if (kind and kind[0] == "delete") or (args.state_dir / job_id).is_file():
+        if (kind and kind[0] != "content") or (args.state_dir / job_id).is_file():
             available_jobs.append(job_id)
         else:
             print(f"남은 사본이 없습니다: {job_id}", flush=True)
