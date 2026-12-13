@@ -53,6 +53,7 @@ export type FileDetailDto = {
 export type RollbackRequestDto = {
   request_id: string;
   version_id: number;
+  expected_active_version_id: number | null;
 };
 export type RollbackResponseDto = {
   request_id: string;

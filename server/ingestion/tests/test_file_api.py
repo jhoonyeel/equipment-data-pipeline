@@ -93,6 +93,38 @@ class FileApiTests(TestCase):
             RollbackEvent.objects.get().version_id, first.resolved_version_id
         )
 
+    def test_rollback_retry_rejects_unseen_request_after_active_version_changes(self):
+        first = self.capture(1, b"A")
+        second = self.capture(2, b"B")
+        item = EquipmentFile.objects.get(equipment_id="eqA", relative_path="data.csv")
+        request_id = uuid.uuid4()
+        payload = {"request_id": str(request_id), "version_id": first.resolved_version_id,
+                   "expected_active_version_id": second.resolved_version_id}
+        third = self.capture(3, b"C")
+        response = self.client.post(f"/api/files/{item.id}/rollbacks/", data=json.dumps(payload),
+                                    content_type="application/json", **self.operator)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["code"], "active_version_changed")
+        item.refresh_from_db()
+        self.assertEqual(item.active_version_id, third.resolved_version_id)
+        self.assertFalse(RollbackEvent.objects.filter(pk=request_id).exists())
+
+    def test_completed_rollback_retry_does_not_change_later_active_version(self):
+        first = self.capture(1, b"A")
+        second = self.capture(2, b"B")
+        item = EquipmentFile.objects.get(equipment_id="eqA", relative_path="data.csv")
+        payload = {"request_id": str(uuid.uuid4()), "version_id": first.resolved_version_id,
+                   "expected_active_version_id": second.resolved_version_id}
+        def submit():
+            return self.client.post(f"/api/files/{item.id}/rollbacks/", data=json.dumps(payload),
+                                    content_type="application/json", **self.operator)
+        self.assertEqual(submit().status_code, 201)
+        third = self.capture(3, b"C")
+        self.assertEqual(submit().status_code, 200)
+        item.refresh_from_db()
+        self.assertEqual(item.active_version_id, third.resolved_version_id)
+        self.assertEqual(RollbackEvent.objects.count(), 1)
+
     def test_short_lived_file_records_creation_and_deletion_without_version(self):
         for sequence, kind in ((1, "create_missing"), (2, "delete")):
             job_id = str(uuid.uuid4())

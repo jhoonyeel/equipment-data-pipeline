@@ -11,9 +11,11 @@ import { mapSession, mapEquipment, mapFile, mapFileDetail, mapRollbackResult } f
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -25,7 +27,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok)
-    throw new ApiError(response.status, data.error || '서버에 요청하지 못했습니다.');
+    throw new ApiError(response.status, data.error || '서버에 요청하지 못했습니다.', data.code);
   return data as T;
 }
 
@@ -69,8 +71,18 @@ export const dashboardApi = {
 
   file: async (id: number) => mapFileDetail(await request<FileDetailDto>(`/files/${id}/`)),
 
-  rollback: async (id: number, version: number, csrf: string) => {
-    const payload: RollbackRequestDto = { request_id: crypto.randomUUID(), version_id: version };
+  rollback: async (
+    id: number,
+    version: number,
+    csrf: string,
+    requestId: string,
+    expectedActiveVersionId: number | null,
+  ) => {
+    const payload: RollbackRequestDto = {
+      request_id: requestId,
+      version_id: version,
+      expected_active_version_id: expectedActiveVersionId,
+    };
     const data = await request<RollbackResponseDto>(`/files/${id}/rollbacks/`, {
       method: 'POST',
       headers: { 'X-CSRF-Token': csrf },

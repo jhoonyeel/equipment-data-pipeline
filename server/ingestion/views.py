@@ -246,6 +246,9 @@ def rollback(request, file_id):
         version_id = data["version_id"]
         if not 1 <= version_id <= MAX_DATABASE_ID:
             raise ValueError("버전 번호가 올바르지 않습니다.")
+        expected = data.get("expected_active_version_id")
+        if expected is not None and (type(expected) is not int or not 1 <= expected <= MAX_DATABASE_ID):
+            raise ValueError("활성 버전 번호가 올바르지 않습니다.")
     except (KeyError, TypeError, ValueError):
         return JsonResponse({"error": "롤백 정보가 올바르지 않습니다."}, status=400)
     with transaction.atomic():
@@ -268,6 +271,8 @@ def rollback(request, file_id):
                     "active_version_id": item.active_version_id,
                 }
             )
+        if "expected_active_version_id" in data and item.active_version_id != expected:
+            return JsonResponse({"error": "활성 버전이 변경되었습니다.", "code": "active_version_changed"}, status=409)
         version = _versions(item).filter(pk=version_id).first()
         if not version:
             return JsonResponse(

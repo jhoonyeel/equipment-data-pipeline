@@ -115,13 +115,23 @@ describe('Agent 데이터 대시보드 API 계약', () => {
         json({ request_id: 'request-1', version_id: 7, active_version_id: 7 }, 201),
       );
     vi.stubGlobal('fetch', fetcher);
-    const result = await dashboardApi.rollback(3, 7, 'csrf-token');
+    const result = await dashboardApi.rollback(
+      3,
+      7,
+      'csrf-token',
+      '11111111-1111-4111-8111-111111111111',
+      null,
+    );
     expect(result).toEqual({ requestId: 'request-1', versionId: 7, activeVersionId: 7 });
     const [url, init] = fetcher.mock.calls[0];
     expect(url).toBe('/api/files/3/rollbacks/');
     expect(init.method).toBe('POST');
     expect(init.headers['X-CSRF-Token']).toBe('csrf-token');
-    expect(JSON.parse(init.body)).toEqual({ request_id: expect.any(String), version_id: 7 });
+    expect(JSON.parse(init.body)).toEqual({
+      request_id: '11111111-1111-4111-8111-111111111111',
+      version_id: 7,
+      expected_active_version_id: null,
+    });
   });
 
   it('롤백 충돌은 HTTP 상태와 오류 메시지를 유지한다', async () => {
@@ -129,7 +139,9 @@ describe('Agent 데이터 대시보드 API 계약', () => {
       'fetch',
       vi.fn().mockResolvedValue(json({ error: '보존된 파일을 확인할 수 없습니다.' }, 409)),
     );
-    await expect(dashboardApi.rollback(3, 7, 'token')).rejects.toMatchObject({
+    await expect(
+      dashboardApi.rollback(3, 7, 'token', '11111111-1111-4111-8111-111111111111', null),
+    ).rejects.toMatchObject({
       status: 409,
       message: '보존된 파일을 확인할 수 없습니다.',
     });

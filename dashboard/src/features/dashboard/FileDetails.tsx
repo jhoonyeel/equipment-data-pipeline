@@ -1,10 +1,16 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { dashboardApi } from '@/api/dashboard';
+import { ApiError, dashboardApi } from '@/api/dashboard';
 import { dashboardQueries, queryKeys } from '@/api/queries';
 import { Check, Clock3, Database, FileText, RotateCcw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { fmt, label } from './display';
+import {
+  clearPendingRollback,
+  readPendingRollback,
+  savePendingRollback,
+  type PendingRollback,
+} from './pendingRollback';
 
 type FileDetailsProps = {
   fileId: number;
@@ -16,16 +22,64 @@ export function FileDetails({ fileId, selectedEquipment, csrf }: FileDetailsProp
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<'versions' | 'events'>('versions');
   const [notice, setNotice] = useState('');
+  const [pendingState, setPendingState] = useState<{
+    pending: PendingRollback | null;
+    error: string | null;
+  }>(() => {
+    try {
+      return { pending: readPendingRollback(fileId), error: null };
+    } catch {
+      return { pending: null, error: '이전 롤백 요청 정보를 읽을 수 없어 새 요청을 차단했습니다.' };
+    }
+  });
 
   const detail = useQuery(dashboardQueries.file(fileId));
   const rollback = useMutation({
-    mutationFn: (version: number) => dashboardApi.rollback(fileId, version, csrf),
-    onSuccess: () => {
-      setNotice('서버의 활성 버전을 복원했습니다. 장비 원본은 변경되지 않습니다.');
+    mutationFn: (request: PendingRollback) =>
+      dashboardApi.rollback(
+        fileId,
+        request.versionId,
+        csrf,
+        request.requestId,
+        request.expectedActiveVersionId,
+      ),
+    onSuccess: (result, request) => {
+      try {
+        clearPendingRollback(fileId);
+        setPendingState({ pending: null, error: null });
+      } catch {
+        setPendingState({
+          pending: request,
+          error: '처리 결과를 확인했지만 요청 기록을 정리하지 못했습니다.',
+        });
+      }
+      setNotice(
+        result.activeVersionId === request.versionId
+          ? '서버의 활성 버전을 복원했습니다. 장비 원본은 변경되지 않습니다.'
+          : '이전 롤백 요청은 처리됐지만 이후 다른 변경이 반영되어 현재 활성 버전이 달라졌습니다.',
+      );
       queryClient.invalidateQueries({ queryKey: queryKeys.file(fileId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.files.all });
     },
-    onError: (error: Error) => setNotice(`롤백에 실패했습니다: ${error.message}`),
+    onError: (error: Error) => {
+      if (error instanceof ApiError && error.code === 'active_version_changed') {
+        try {
+          clearPendingRollback(fileId);
+          setPendingState({ pending: null, error: null });
+        } catch {
+          setPendingState((state) => ({ ...state, error: '요청 기록을 정리하지 못했습니다.' }));
+        }
+        setNotice(
+          '요청 전 확인한 활성 버전이 바뀌어 롤백하지 않았습니다. 최신 상태를 확인한 뒤 다시 요청하세요.',
+        );
+        queryClient.invalidateQueries({ queryKey: queryKeys.file(fileId) });
+        queryClient.invalidateQueries({ queryKey: queryKeys.files.all });
+        return;
+      }
+      setNotice(
+        `롤백 결과를 확인하지 못했습니다: ${error.message}. 같은 요청으로 다시 확인하세요.`,
+      );
+    },
   });
 
   const fileName = detail.data?.file.path.split('/').pop();
@@ -33,8 +87,30 @@ export function FileDetails({ fileId, selectedEquipment, csrf }: FileDetailsProp
   const events = [...(detail.data?.events ?? [])].reverse();
 
   const handleRollback = (versionId: number) => {
-    if (window.confirm(`버전 ${versionId}을 서버의 활성 버전으로 복원할까요?`)) {
-      rollback.mutate(versionId);
+    if (
+      pendingState.error ||
+      (pendingState.pending && pendingState.pending.versionId !== versionId)
+    )
+      return;
+    if (!window.confirm(`버전 ${versionId}을 서버의 활성 버전으로 복원할까요?`)) return;
+    try {
+      const request = readPendingRollback(fileId) ?? {
+        requestId: crypto.randomUUID(),
+        versionId,
+        expectedActiveVersionId: detail.data!.file.activeVersionId,
+      };
+      if (request.versionId !== versionId) {
+        setPendingState({ pending: request, error: null });
+        return;
+      }
+      savePendingRollback(fileId, request);
+      setPendingState({ pending: request, error: null });
+      rollback.mutate(request);
+    } catch {
+      setPendingState({
+        pending: null,
+        error: '롤백 요청을 안전하게 기록할 수 없어 전송하지 않았습니다.',
+      });
     }
   };
 
@@ -86,6 +162,17 @@ export function FileDetails({ fileId, selectedEquipment, csrf }: FileDetailsProp
               </button>
             </div>
             <div className="px-5 py-standard">
+              {pendingState.error && (
+                <div className="notice" role="alert">
+                  {pendingState.error}
+                </div>
+              )}
+              {pendingState.pending && (
+                <div className="notice">
+                  버전 {pendingState.pending.versionId}의 이전 롤백 결과를 확인해야 합니다. 같은
+                  요청을 다시 확인할 수 있습니다.
+                </div>
+              )}
               {notice && (
                 <div className="notice" role="status">
                   {notice}
@@ -123,12 +210,19 @@ export function FileDetails({ fileId, selectedEquipment, csrf }: FileDetailsProp
                         size="sm"
                         disabled={
                           rollback.isPending ||
-                          !v.available ||
-                          detail.data.file.activeVersionId === v.id
+                          Boolean(pendingState.error) ||
+                          (pendingState.pending
+                            ? pendingState.pending.versionId !== v.id
+                            : !v.available || detail.data.file.activeVersionId === v.id)
                         }
                         onClick={() => handleRollback(v.id)}
                       >
-                        <RotateCcw size={13} /> {rollback.isPending ? '복원 중…' : '복원'}
+                        <RotateCcw size={13} />{' '}
+                        {rollback.isPending
+                          ? '확인 중…'
+                          : pendingState.pending?.versionId === v.id
+                            ? '다시 확인'
+                            : '복원'}
                       </Button>
                     </div>
                   ))}
