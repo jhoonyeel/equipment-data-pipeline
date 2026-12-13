@@ -8,6 +8,7 @@ class Job(models.Model):
         RECEIVING = "receiving"
         READY = "ready"
         PROCESSING = "processing"
+        RETRYING = "retrying"
         COMPLETE = "complete"
         FAILED = "failed"
 

@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from celery.exceptions import Retry
 from django.conf import settings
 from django.test import TestCase, override_settings
 
@@ -77,6 +78,7 @@ class PeriodicCleanupTests(TestCase):
                 Job.State.RECEIVING,
                 Job.State.READY,
                 Job.State.PROCESSING,
+                Job.State.RETRYING,
                 Job.State.FAILED,
             ):
                 job = Job.objects.create(
@@ -117,6 +119,7 @@ class PeriodicCleanupTests(TestCase):
                 Job.State.RECEIVING,
                 Job.State.READY,
                 Job.State.PROCESSING,
+                Job.State.RETRYING,
                 Job.State.FAILED,
             ):
                 self.assertTrue((incoming / str(jobs[state].id)).exists())
@@ -184,8 +187,8 @@ class PeriodicCleanupTests(TestCase):
             cleanup_completed_incoming_files.run()
             self.assertFalse(paths[0].exists())
 
-    def test_storage_failure_remains_failed(self):
-        """최종 파일 저장 실패는 완료로 표시하지 않는다."""
+    def test_storage_failure_retries_and_preserves_snapshot(self):
+        """파일 저장이 일시 실패하면 같은 작업을 재시도하고 나중에 완료한다."""
         with (
             TemporaryDirectory() as directory,
             override_settings(DATA_ROOT=Path(directory)),
@@ -205,12 +208,44 @@ class PeriodicCleanupTests(TestCase):
                 patch(
                     "ingestion.tasks.shutil.copyfile", side_effect=OSError("저장 실패")
                 ),
-                self.assertRaises(OSError),
+                patch.object(store_job, "retry", side_effect=Retry()) as retry,
+                self.assertRaises(Retry),
             ):
                 store_job.run(str(job.id))
 
             job.refresh_from_db()
-            self.assertEqual(job.state, Job.State.FAILED)
+            self.assertEqual(job.state, Job.State.RETRYING)
             self.assertFalse(FileVersion.objects.filter(job=job).exists())
             self.assertFalse(FileEvent.objects.filter(job=job).exists())
             self.assertTrue(incoming.exists())
+            self.assertEqual(
+                retry.call_args.kwargs["countdown"],
+                settings.STORAGE_RETRY_DELAY_SECONDS,
+            )
+
+            store_job.run(str(job.id))
+            job.refresh_from_db()
+            self.assertEqual(job.state, Job.State.COMPLETE)
+            self.assertEqual(job.error, "")
+            self.assertEqual(Path(job.version.stored_path).read_bytes(), b"data")
+            self.assertEqual(FileVersion.objects.filter(job=job).count(), 1)
+            self.assertEqual(FileEvent.objects.filter(job=job).count(), 1)
+
+    def test_missing_snapshot_does_not_retry_without_data(self):
+        """서버 임시 파일이 없으면 반복 저장 대신 실패를 표시한다."""
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(DATA_ROOT=Path(directory)),
+        ):
+            job = Job.objects.create(
+                equipment_id="eqA",
+                relative_path="missing.csv",
+                sequence=1,
+                sha256=hashlib.sha256(b"data").hexdigest(),
+                state=Job.State.READY,
+            )
+            with self.assertRaises(FileNotFoundError):
+                store_job.run(str(job.id))
+            job.refresh_from_db()
+            self.assertEqual(job.state, Job.State.FAILED)
+            self.assertFalse(FileVersion.objects.filter(job=job).exists())

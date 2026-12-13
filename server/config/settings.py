@@ -21,6 +21,7 @@ DATABASES = {
     }
 }
 CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", "redis://redis:6379/0")
+STORAGE_RETRY_DELAY_SECONDS = int(os.environ.get("STORAGE_RETRY_DELAY_SECONDS", "30"))
 TEMP_CLEANUP_INTERVAL_SECONDS = int(
     os.environ.get("TEMP_CLEANUP_INTERVAL_SECONDS", "3600")
 )

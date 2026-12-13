@@ -13,19 +13,19 @@ from .models import FileEvent, FileVersion, Job
 logger = logging.getLogger(__name__)
 
 
-@shared_task
-def store_job(job_id):
+@shared_task(bind=True, max_retries=None)
+def store_job(self, job_id):
     with transaction.atomic():
         job = Job.objects.select_for_update().get(pk=job_id)
-        if job.state != Job.State.READY:
+        if job.state not in (Job.State.READY, Job.State.RETRYING):
             return
         job.state = Job.State.PROCESSING
         job.save(update_fields=["state"])
     source = settings.DATA_ROOT / "incoming" / str(job.id)
     destination = settings.DATA_ROOT / "versions" / str(job.id)
-    destination.parent.mkdir(parents=True, exist_ok=True)
     partial = destination.with_suffix(".partial")
     try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, partial)
         os.replace(partial, destination)
         with transaction.atomic():
@@ -36,11 +36,25 @@ def store_job(job_id):
             )
             FileEvent.objects.get_or_create(job=job, defaults={"kind": "created"})
             job.state = Job.State.COMPLETE
-            job.save(update_fields=["state"])
+            job.error = ""
+            job.save(update_fields=["state", "error"])
     except OSError as exc:
-        partial.unlink(missing_ok=True)
-        Job.objects.filter(pk=job_id).update(state=Job.State.FAILED, error=str(exc))
-        raise
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            logger.warning(
+                "미완성 최종 파일 정리에 실패했습니다. 작업 ID: %s",
+                job_id,
+                exc_info=True,
+            )
+        if isinstance(exc, FileNotFoundError) and not source.exists():
+            Job.objects.filter(pk=job_id).update(state=Job.State.FAILED, error=str(exc))
+            raise
+        Job.objects.filter(pk=job_id).update(state=Job.State.RETRYING, error=str(exc))
+        logger.warning(
+            "파일 저장에 실패해 재시도합니다. 작업 ID: %s", job_id, exc_info=True
+        )
+        raise self.retry(exc=exc, countdown=settings.STORAGE_RETRY_DELAY_SECONDS)
 
     # 저장 완료 이후의 임시 파일 정리 실패는 수집 실패와 구분한다.
     try:
