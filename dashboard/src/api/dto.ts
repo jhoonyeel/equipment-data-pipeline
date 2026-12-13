@@ -14,6 +14,9 @@ export type EquipmentDto = {
   retrying: number;
   failed: number;
   initial_failures: number;
+  local_pending: number | null;
+  local_retrying: number | null;
+  local_failures: number | null;
 };
 
 export type FileDto = {

@@ -32,6 +32,9 @@ export const mapEquipment = (dto: EquipmentDto): Equipment => ({
   retrying: dto.retrying,
   failed: dto.failed,
   initialFailures: dto.initial_failures,
+  localPending: dto.local_pending,
+  localRetrying: dto.local_retrying,
+  localFailures: dto.local_failures,
 });
 
 export const mapFile = (dto: FileDto): FileItem => ({

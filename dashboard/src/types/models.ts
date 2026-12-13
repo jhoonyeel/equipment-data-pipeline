@@ -14,6 +14,9 @@ export type Equipment = {
   retrying: number;
   failed: number;
   initialFailures: number;
+  localPending: number | null;
+  localRetrying: number | null;
+  localFailures: number | null;
 };
 
 export type FileItem = {

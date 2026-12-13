@@ -48,3 +48,16 @@ class DashboardTests(TestCase):
         response = self.client.post('/api/agent/heartbeat/', data=json.dumps({'activity': 'made-up'}), content_type='application/json', HTTP_X_AGENT_KEY='key-a', HTTP_X_EQUIPMENT_ID='eqA')
         self.assertEqual(response.status_code, 400)
         self.assertFalse(AgentStatus.objects.exists())
+
+    def test_agent_local_counts_are_separate_from_server_counts(self):
+        headers = {'HTTP_X_AGENT_KEY': 'key-a', 'HTTP_X_EQUIPMENT_ID': 'eqA'}
+        payload = {'activity': 'watching', 'local_pending': 4, 'local_retrying': 2, 'local_failures': 1}
+        response = self.client.post('/api/agent/heartbeat/', data=json.dumps(payload), content_type='application/json', **headers)
+        self.assertEqual(response.status_code, 200)
+        self.login()
+        state = self.client.get('/api/dashboard/equipment/').json()['equipment'][0]
+        self.assertEqual((state['local_pending'], state['local_retrying'], state['local_failures']), (4, 2, 1))
+        self.assertEqual((state['pending'], state['retrying'], state['failed']), (0, 0, 0))
+        invalid = self.client.post('/api/agent/heartbeat/', data=json.dumps({**payload, 'local_pending': -1}), content_type='application/json', **headers)
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(AgentStatus.objects.get(pk='eqA').local_pending, 4)

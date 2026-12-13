@@ -99,11 +99,14 @@ def agent_heartbeat(request):
         data = json.loads(request.body)
         activity = data["activity"]
         failures = data.get("initial_failures", 0)
-        if activity not in ("collecting", "watching", "recovering", "error") or type(failures) is not int or not 0 <= failures <= 2147483647:
+        local_counts = [data.get(name) for name in ("local_pending", "local_retrying", "local_failures")]
+        if (activity not in ("collecting", "watching", "recovering", "error")
+            or type(failures) is not int or not 0 <= failures <= 2147483647
+            or any(value is not None and (type(value) is not int or not 0 <= value <= 2147483647) for value in local_counts)):
             raise ValueError()
     except (ValueError, TypeError, KeyError):
         return JsonResponse({"error": "상태 정보가 올바르지 않습니다."}, status=400)
-    AgentStatus.objects.update_or_create(equipment_id=request.headers["X-Equipment-Id"], defaults={"last_seen": timezone.now(), "activity": activity, "initial_failures": failures})
+    AgentStatus.objects.update_or_create(equipment_id=request.headers["X-Equipment-Id"], defaults={"last_seen": timezone.now(), "activity": activity, "initial_failures": failures, "local_pending": local_counts[0], "local_retrying": local_counts[1], "local_failures": local_counts[2]})
     return JsonResponse({"ok": True})
 
 
@@ -118,7 +121,7 @@ def dashboard_equipment(request):
         status = AgentStatus.objects.filter(pk=equipment).first()
         jobs = Job.objects.filter(equipment_id=equipment)
         last = FileEvent.objects.filter(job__equipment_id=equipment, job__state=Job.State.COMPLETE, job__kind="content").aggregate(value=Max("created_at"))["value"]
-        result.append({"equipment": equipment, "online": bool(status and status.last_seen >= timezone.now() - timedelta(seconds=45)), "last_seen": status.last_seen.isoformat() if status else None, "activity": status.activity if status else None, "initial_failures": status.initial_failures if status else 0, "pending": jobs.filter(state__in=[Job.State.RECEIVING, Job.State.READY, Job.State.PROCESSING]).count(), "retrying": jobs.filter(state=Job.State.RETRYING).count(), "failed": jobs.filter(state__in=[Job.State.FAILED, Job.State.LOST, Job.State.SKIPPED]).count(), "last_completed": last.isoformat() if last else None})
+        result.append({"equipment": equipment, "online": bool(status and status.last_seen >= timezone.now() - timedelta(seconds=45)), "last_seen": status.last_seen.isoformat() if status else None, "activity": status.activity if status else None, "initial_failures": status.initial_failures if status else 0, "local_pending": status.local_pending if status else None, "local_retrying": status.local_retrying if status else None, "local_failures": status.local_failures if status else None, "pending": jobs.filter(state__in=[Job.State.RECEIVING, Job.State.READY, Job.State.PROCESSING]).count(), "retrying": jobs.filter(state=Job.State.RETRYING).count(), "failed": jobs.filter(state__in=[Job.State.FAILED, Job.State.LOST, Job.State.SKIPPED]).count(), "last_completed": last.isoformat() if last else None})
     return JsonResponse({"equipment": result})
 
 

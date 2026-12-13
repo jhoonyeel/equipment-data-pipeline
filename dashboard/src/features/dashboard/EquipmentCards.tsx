@@ -62,9 +62,17 @@ export function EquipmentCards({
                 </strong>
               </div>
               <div className="mt-compact flex justify-between text-caption text-ink-3 [&_strong]:font-semibold [&_strong]:text-ink-2">
-                <span>대기 / 재시도 / 실패</span>
+                <span>서버 대기 / 재시도 / 실패</span>
                 <strong>
                   {state ? `${state.pending} / ${state.retrying} / ${state.failed}` : '—'}
+                </strong>
+              </div>
+              <div className="mt-compact flex justify-between text-caption text-ink-3 [&_strong]:font-semibold [&_strong]:text-ink-2">
+                <span>Agent 최근 보고: 대기 / 재확인 / 실패 기록(누적)</span>
+                <strong>
+                  {state?.online && state.localPending !== null
+                    ? `${state.localPending} / ${state.localRetrying ?? '—'} / ${state.localFailures ?? '—'}`
+                    : '확인 불가'}
                 </strong>
               </div>
               {Boolean(state?.initialFailures) && (

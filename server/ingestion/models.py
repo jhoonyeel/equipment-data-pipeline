@@ -120,3 +120,6 @@ class AgentStatus(models.Model):
     last_seen = models.DateTimeField()
     activity = models.CharField(max_length=32)
     initial_failures = models.PositiveIntegerField(default=0)
+    local_pending = models.PositiveIntegerField(null=True, blank=True)
+    local_retrying = models.PositiveIntegerField(null=True, blank=True)
+    local_failures = models.PositiveIntegerField(null=True, blank=True)
