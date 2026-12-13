@@ -255,6 +255,8 @@ def submit_deletion(request):
             raise ValueError("순서 번호가 올바르지 않습니다.")
     except (KeyError, TypeError, ValueError):
         return JsonResponse({"error": "작업 정보가 올바르지 않습니다."}, status=400)
+    if data["equipment"] != request.headers["X-Equipment-Id"]:
+        return JsonResponse({"error": "다른 장비에 접근할 수 없습니다."}, status=403)
     with transaction.atomic():
         file_state, _ = EquipmentFile.objects.get_or_create(
             equipment_id=data["equipment"], relative_path=data["path"]
@@ -320,6 +322,8 @@ def submit_incident(request):
             raise ValueError("오류 정보가 올바르지 않습니다.")
     except (KeyError, TypeError, ValueError):
         return JsonResponse({"error": "오류 정보가 올바르지 않습니다."}, status=400)
+    if data["equipment"] != request.headers["X-Equipment-Id"]:
+        return JsonResponse({"error": "다른 장비에 접근할 수 없습니다."}, status=403)
     with transaction.atomic():
         existing = (
             AgentIncident.objects.select_for_update().filter(pk=incident_id).first()
@@ -390,6 +394,8 @@ def equipment_recovery(request, equipment):
         return JsonResponse({"error": "Agent 인증에 실패했습니다."}, status=401)
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", equipment):
         return JsonResponse({"error": "장비 정보가 올바르지 않습니다."}, status=400)
+    if equipment != request.headers["X-Equipment-Id"]:
+        return JsonResponse({"error": "다른 장비에 접근할 수 없습니다."}, status=403)
     states = {
         row["relative_path"]: row["last_sequence"]
         for row in EquipmentFile.objects.filter(equipment_id=equipment).values(
@@ -436,9 +442,11 @@ class ReceiveProgressHandler(FileUploadHandler):
 
 
 def authorized(request):
+    equipment = request.headers.get("X-Equipment-Id", "")
     key = request.headers.get("X-Agent-Key", "")
-    return bool(settings.AGENT_API_KEY) and hmac.compare_digest(
-        key, settings.AGENT_API_KEY
+    expected = settings.AGENT_CREDENTIALS.get(equipment)
+    return bool(expected and key) and hmac.compare_digest(
+        hashlib.sha256(key.encode()).digest(), hashlib.sha256(expected.encode()).digest()
     )
 
 
@@ -662,7 +670,7 @@ def status(request, job_id):
     if not authorized(request):
         return JsonResponse({"error": "Agent 인증에 실패했습니다."}, status=401)
     try:
-        return job_response(Job.objects.get(pk=job_id))
+        return job_response(Job.objects.get(pk=job_id, equipment_id=request.headers["X-Equipment-Id"]))
     except Job.DoesNotExist:
         return JsonResponse({"error": "해당 작업을 찾을 수 없습니다."}, status=404)
 
@@ -675,7 +683,7 @@ def skip_missing(request, job_id):
         return JsonResponse({"error": "Agent 인증에 실패했습니다."}, status=401)
     try:
         sequence = int(request.POST["sequence"])
-        successor = Job.objects.get(pk=job_id)
+        successor = Job.objects.get(pk=job_id, equipment_id=request.headers["X-Equipment-Id"])
     except (KeyError, ValueError, Job.DoesNotExist):
         return JsonResponse(
             {"error": "작업 또는 순서 번호가 올바르지 않습니다."}, status=400

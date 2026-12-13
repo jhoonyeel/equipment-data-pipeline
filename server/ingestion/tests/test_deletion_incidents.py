@@ -12,6 +12,7 @@ from ..models import AgentIncident, EquipmentFile, FileEvent, FileVersion, Job
 from ..tasks import recover_pending_jobs, store_job
 
 
+@override_settings(AGENT_CREDENTIALS={"eqA": "test-agent-eqA"})
 class DeletionAndIncidentTests(TestCase):
     def post_json(self, path, body):
         return self.client.post(
@@ -19,7 +20,8 @@ class DeletionAndIncidentTests(TestCase):
             data=json.dumps(body),
             content_type="application/json",
             HTTP_HOST="localhost",
-            HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+            HTTP_X_AGENT_KEY="test-agent-eqA",
+            HTTP_X_EQUIPMENT_ID="eqA",
         )
 
     def test_invalid_event_identifiers_do_not_create_work(self):
@@ -224,7 +226,8 @@ class DeletionAndIncidentTests(TestCase):
         response = self.client.get(
             "/api/equipment/eqA/recovery/",
             HTTP_HOST="localhost",
-            HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+            HTTP_X_AGENT_KEY="test-agent-eqA",
+            HTTP_X_EQUIPMENT_ID="eqA",
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["files"], {"x.csv": 5})

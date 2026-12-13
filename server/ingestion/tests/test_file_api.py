@@ -21,6 +21,7 @@ from ..models import EquipmentFile, FileEvent, FileVersion, Job, RollbackEvent
 from ..tasks import store_job
 
 
+@override_settings(AGENT_CREDENTIALS={"eqA": "test-agent-eqA"})
 class FileApiTests(TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
@@ -108,7 +109,8 @@ class FileApiTests(TestCase):
                     data=json.dumps(body),
                     content_type="application/json",
                     HTTP_HOST="localhost",
-                    HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                    HTTP_X_AGENT_KEY="test-agent-eqA",
+                    HTTP_X_EQUIPMENT_ID="eqA",
                 )
             self.assertEqual(response.status_code, 202)
             store_job.run(job_id)
@@ -190,7 +192,8 @@ class FileApiTests(TestCase):
                 item.id,
                 first.resolved_version_id,
                 HTTP_HOST="localhost",
-                HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                HTTP_X_AGENT_KEY="test-agent-eqA",
+                HTTP_X_EQUIPMENT_ID="eqA",
             ).status_code,
             401,
         )
@@ -251,6 +254,7 @@ class FileApiTests(TestCase):
         self.assertEqual(FileVersion.objects.count(), 2)
 
 
+@override_settings(AGENT_CREDENTIALS={"eqA": "test-agent-eqA"})
 class RollbackConcurrencyTests(TransactionTestCase):
     @skipUnlessDBFeature("has_select_for_update")
     def test_deletion_and_rollback_are_serialized(self):

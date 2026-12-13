@@ -22,6 +22,7 @@ from ..tasks import (
 )
 
 
+@override_settings(AGENT_CREDENTIALS={"eqA": "test-agent-eqA"})
 class StoreJobCleanupTests(TestCase):
     def test_cleanup_failure_does_not_reverse_completed_job(self):
         """저장 완료 후 임시 파일 삭제 실패는 수집 결과를 바꾸지 않는다."""
@@ -67,6 +68,7 @@ class StoreJobCleanupTests(TestCase):
             self.assertIn(str(job.id), logs.output[0])
 
 
+@override_settings(AGENT_CREDENTIALS={"eqA": "test-agent-eqA"})
 class PeriodicCleanupTests(TestCase):
     def test_only_old_completed_incoming_files_are_removed(self):
         """완료된 작업의 오래된 임시 파일만 지우고 재시도 대상은 보존한다."""
@@ -147,7 +149,7 @@ class PeriodicCleanupTests(TestCase):
             response = self.client.post(
                 "/api/jobs/",
                 HTTP_HOST="localhost",
-                HTTP_X_AGENT_KEY=settings.AGENT_API_KEY,
+                HTTP_X_AGENT_KEY="test-agent-eqA",
                 HTTP_X_JOB_ID=str(completed.id),
                 HTTP_X_EQUIPMENT_ID=completed.equipment_id,
                 HTTP_X_RELATIVE_PATH=completed.relative_path,
@@ -269,6 +271,7 @@ class PeriodicCleanupTests(TestCase):
             self.assertFalse(FileVersion.objects.filter(job=job).exists())
 
 
+@override_settings(AGENT_CREDENTIALS={"eqA": "test-agent-eqA"})
 class AbandonedAttemptCleanupTests(TestCase):
     def test_cleanup_preserves_active_and_referenced_files(self):
         """만료된 미참조 시도만 지우고 활성·버전·최신 파일을 보존한다."""

@@ -265,7 +265,7 @@ def _send_once(job_id, state_dir, server, key, interval):
         if kind != "content":
             return requests.post(
                 f"{server}/api/file-events/",
-                headers={"X-Agent-Key": key},
+                headers={"X-Agent-Key": key, "X-Equipment-Id": equipment},
                 json={
                     "id": job_id,
                     "equipment": equipment,
@@ -288,7 +288,7 @@ def _send_once(job_id, state_dir, server, key, interval):
 
     try:
         response = requests.get(
-            f"{server}/api/jobs/{job_id}/", headers={"X-Agent-Key": key}, timeout=10
+            f"{server}/api/jobs/{job_id}/", headers={"X-Agent-Key": key, "X-Equipment-Id": equipment}, timeout=10
         )
         if response.status_code == 404:
             response = post()
@@ -310,7 +310,7 @@ def _send_once(job_id, state_dir, server, key, interval):
             else:
                 response = requests.post(
                     f"{server}/api/jobs/{job_id}/skip-missing/",
-                    headers={"X-Agent-Key": key},
+                    headers={"X-Agent-Key": key, "X-Equipment-Id": equipment},
                     data={"sequence": missing_sequence},
                     timeout=10,
                 )
@@ -374,7 +374,7 @@ def _send(job_id, state_dir, server, key, interval):
             if kind != "content":
                 response = requests.post(
                     f"{server}/api/file-events/",
-                    headers={"X-Agent-Key": key},
+                    headers={"X-Agent-Key": key, "X-Equipment-Id": equipment},
                     json={
                         "id": job_id,
                         "equipment": equipment,
@@ -409,7 +409,7 @@ def _send(job_id, state_dir, server, key, interval):
             try:
                 status_response = requests.get(
                     f"{server}/api/jobs/{job_id}/",
-                    headers={"X-Agent-Key": key},
+                    headers={"X-Agent-Key": key, "X-Equipment-Id": equipment},
                     timeout=10,
                 )
                 if status_response.status_code != 404:
@@ -428,7 +428,7 @@ def _send(job_id, state_dir, server, key, interval):
     while True:
         try:
             response = requests.get(
-                f"{server}/api/jobs/{job_id}/", headers={"X-Agent-Key": key}, timeout=10
+                f"{server}/api/jobs/{job_id}/", headers={"X-Agent-Key": key, "X-Equipment-Id": equipment}, timeout=10
             )
             response.raise_for_status()
         except requests.RequestException as exc:
@@ -458,18 +458,24 @@ def _send(job_id, state_dir, server, key, interval):
             ):
                 try:
                     send(previous[0], state_dir, server, key, interval)
+                except requests.HTTPError as exc:
+                    if exc.response is not None and exc.response.status_code in (401, 403):
+                        raise
+                    print("이전 작업 전송에 실패해 다시 확인합니다.", flush=True)
                 except (requests.RequestException, ValueError, FileNotFoundError):
                     print("이전 작업 전송에 실패해 다시 확인합니다.", flush=True)
             else:
                 try:
                     response = requests.post(
                         f"{server}/api/jobs/{job_id}/skip-missing/",
-                        headers={"X-Agent-Key": key},
+                        headers={"X-Agent-Key": key, "X-Equipment-Id": equipment},
                         data={"sequence": missing_sequence},
                         timeout=10,
                     )
                     response.raise_for_status()
-                except requests.RequestException:
+                except requests.RequestException as exc:
+                    if isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code in (401, 403):
+                        raise
                     print("이전 작업 상태를 확인하지 못해 다시 시도합니다.", flush=True)
         if result["state"] == "complete":
             (state_dir / job_id).unlink(missing_ok=True)
@@ -498,7 +504,9 @@ def _send(job_id, state_dir, server, key, interval):
                             timeout=30,
                         )
                     response.raise_for_status()
-                except requests.RequestException:
+                except requests.RequestException as exc:
+                    if isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code in (401, 403):
+                        raise
                     print("재전송에 실패해 다시 시도합니다.", flush=True)
                 time.sleep(interval)
                 continue
