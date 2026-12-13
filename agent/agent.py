@@ -20,6 +20,29 @@ _job_locks = weakref.WeakValueDictionary()
 _job_locks_guard = threading.Lock()
 
 
+def allocate_sequence(db, equipment, relative):
+    """서버 기준 순서를 복구하기 전에는 로컬 확보 순서만 남긴다."""
+    has_state = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_state'"
+    ).fetchone()
+    if has_state:
+        state = db.execute(
+            "SELECT ready FROM recovery_state WHERE equipment=?", (equipment,)
+        ).fetchone()
+        if state and not state[0]:
+            return None
+    row = db.execute(
+        "SELECT value FROM sequences WHERE equipment=? AND path=?",
+        (equipment, relative),
+    ).fetchone()
+    sequence = (row[0] if row else 0) + 1
+    db.execute(
+        "INSERT INTO sequences VALUES (?, ?, ?) ON CONFLICT(equipment, path) DO UPDATE SET value=excluded.value",
+        (equipment, relative, sequence),
+    )
+    return sequence
+
+
 def copy_snapshot(source: Path, destination: Path, *, max_bytes=None):
     """원본을 읽어 사본을 만들고 읽는 동안 변경이 의심되면 사본을 버린다."""
     before = source.stat()
@@ -104,15 +127,7 @@ def prepare_collection_job(root, relative, equipment, state_dir, event_kind="aut
                         digest.update(chunk)
                 # 같은 파일의 동시 수집이 같은 순서 번호를 할당하지 않도록 한다.
                 db.execute("BEGIN IMMEDIATE")
-                row = db.execute(
-                    "SELECT value FROM sequences WHERE equipment=? AND path=?",
-                    (equipment, relative),
-                ).fetchone()
-                sequence = (row[0] if row else 0) + 1
-                db.execute(
-                    "INSERT INTO sequences VALUES (?, ?, ?) ON CONFLICT(equipment, path) DO UPDATE SET value=excluded.value",
-                    (equipment, relative, sequence),
-                )
+                sequence = allocate_sequence(db, equipment, relative)
                 db.execute(
                     "INSERT INTO jobs (id, equipment, path, sequence, sha256, event_kind) VALUES (?, ?, ?, ?, ?, ?)",
                     (
@@ -178,16 +193,8 @@ def prepare_deletion_job(relative, equipment, state_dir, kind="delete"):
         ).fetchone()
         if deleted and kind == "delete":
             return None
-        row = db.execute(
-            "SELECT value FROM sequences WHERE equipment=? AND path=?",
-            (equipment, relative),
-        ).fetchone()
-        sequence = (row[0] if row else 0) + 1
+        sequence = allocate_sequence(db, equipment, relative)
         job_id = str(uuid.uuid4())
-        db.execute(
-            "INSERT INTO sequences VALUES (?, ?, ?) ON CONFLICT(equipment, path) DO UPDATE SET value=excluded.value",
-            (equipment, relative, sequence),
-        )
         db.execute(
             "INSERT INTO jobs (id,equipment,path,sequence,sha256,kind) VALUES (?,?,?,?,?,?)",
             (job_id, equipment, relative, sequence, "", kind),
@@ -211,6 +218,130 @@ def send(job_id, state_dir, server, key, interval):
             _job_locks[lock_key] = lock
     with lock:
         return _send(job_id, state_dir, server, key, interval)
+
+
+def send_once(job_id, state_dir, server, key, interval):
+    """한 번만 접수·조회하고 대기 중이면 작업자를 반환한다."""
+    lock_key = (str(state_dir.resolve()), job_id)
+    with _job_locks_guard:
+        lock = _job_locks.get(lock_key)
+        if lock is None:
+            lock = threading.RLock()
+            _job_locks[lock_key] = lock
+    if not lock.acquire(blocking=False):
+        return False
+    try:
+        return _send_once(job_id, state_dir, server, key, interval)
+    finally:
+        lock.release()
+
+
+def _send_once(job_id, state_dir, server, key, interval):
+    with sqlite3.connect(state_dir / "state.sqlite3") as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+        row = db.execute(
+            "SELECT equipment, path, sequence, sha256"
+            + (", kind" if "kind" in columns else ", 'content'")
+            + (", event_kind" if "event_kind" in columns else ", 'auto'")
+            + " FROM jobs WHERE id=?",
+            (job_id,),
+        ).fetchone()
+    if not row:
+        return True
+    equipment, relative, sequence, sha256, kind, event_kind = row
+    if sequence is None:
+        return False
+    headers = {
+        "X-Agent-Key": key,
+        "X-Job-Id": job_id,
+        "X-Equipment-Id": equipment,
+        "X-Relative-Path": quote(relative, safe="/"),
+        "X-Sequence": str(sequence),
+        "X-SHA256": sha256,
+        "X-Event-Kind": event_kind,
+    }
+
+    def post():
+        if kind != "content":
+            return requests.post(
+                f"{server}/api/file-events/",
+                headers={"X-Agent-Key": key},
+                json={
+                    "id": job_id,
+                    "equipment": equipment,
+                    "path": relative,
+                    "sequence": sequence,
+                    "kind": kind,
+                },
+                timeout=30,
+            )
+        with (
+            snapshot_lock(state_dir, job_id),
+            (state_dir / job_id).open("rb") as payload,
+        ):
+            return requests.post(
+                f"{server}/api/jobs/",
+                headers=headers,
+                files={"file": ("snapshot", payload)},
+                timeout=30,
+            )
+
+    try:
+        response = requests.get(
+            f"{server}/api/jobs/{job_id}/", headers={"X-Agent-Key": key}, timeout=10
+        )
+        if response.status_code == 404:
+            response = post()
+        response.raise_for_status()
+        result = response.json()
+        missing_sequence = result.get("missing_sequence")
+        if missing_sequence is not None:
+            with sqlite3.connect(state_dir / "state.sqlite3") as db:
+                previous = db.execute(
+                    "SELECT id"
+                    + (", kind" if "kind" in columns else ", 'content'")
+                    + " FROM jobs WHERE equipment=? AND path=? AND sequence=?",
+                    (equipment, relative, missing_sequence),
+                ).fetchone()
+            if previous and (
+                previous[1] != "content" or (state_dir / previous[0]).is_file()
+            ):
+                send_once(previous[0], state_dir, server, key, interval)
+            else:
+                response = requests.post(
+                    f"{server}/api/jobs/{job_id}/skip-missing/",
+                    headers={"X-Agent-Key": key},
+                    data={"sequence": missing_sequence},
+                    timeout=10,
+                )
+                response.raise_for_status()
+        if result["state"] == "complete":
+            (state_dir / job_id).unlink(missing_ok=True)
+            with sqlite3.connect(state_dir / "state.sqlite3") as db:
+                db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+            return True
+        if result["state"] == "skipped":
+            return True
+        if result["state"] == "lost":
+            raise RuntimeError("서버에서 수집 내용의 손실을 확인했습니다.")
+        if result["state"] == "failed":
+            if result.get("server_recovery"):
+                return False
+            if result.get("retransmit") and (state_dir / job_id).is_file():
+                response = post()
+                response.raise_for_status()
+                return False
+            raise RuntimeError("서버 처리에 실패했습니다. 로컬 사본은 보관됩니다.")
+        return False
+    except requests.RequestException as exc:
+        if (
+            isinstance(exc, requests.HTTPError)
+            and exc.response is not None
+            and exc.response.status_code < 500
+            and exc.response.status_code not in (408, 429)
+        ):
+            raise
+        return False
 
 
 def _send(job_id, state_dir, server, key, interval):
@@ -435,7 +566,7 @@ def main():
             key,
             args.interval,
             prepare_collection_job,
-            send,
+            send_once,
             pending_jobs,
         )
         return

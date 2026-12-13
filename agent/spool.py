@@ -156,7 +156,7 @@ def reserve_snapshot(
                                 old_id,
                                 equipment,
                                 relative,
-                                sequence,
+                                sequence if sequence is not None else 0,
                                 "저장 완료 미확인 사본이 공간 한도로 제거됨",
                             ),
                         )

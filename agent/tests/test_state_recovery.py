@@ -4,12 +4,61 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from recovery import recover_local_state
+from recovery import begin_local_recovery, recover_local_state
 
 from agent import prepare_collection_job
 
 
 class LocalStateRecoveryTests(unittest.TestCase):
+    def test_provisional_eviction_records_loss_without_assigning_server_sequence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, state = Path(directory) / "root", Path(directory) / "state"
+            root.mkdir()
+            source = root / "data.csv"
+            begin_local_recovery(state, "eqA")
+            with patch("spool._quota_bytes", return_value=(5, 100)):
+                source.write_bytes(b"AAAA")
+                first = prepare_collection_job(root, "data.csv", "eqA", state)
+                source.write_bytes(b"BBBB")
+                second = prepare_collection_job(root, "data.csv", "eqA", state)
+            with sqlite3.connect(state / "state.sqlite3") as db:
+                self.assertEqual(
+                    db.execute("SELECT id, sequence FROM jobs").fetchall(),
+                    [(second, None)],
+                )
+                self.assertEqual(
+                    db.execute("SELECT id, sequence FROM snapshot_losses").fetchall(),
+                    [(first, 0)],
+                )
+            self.assertFalse((state / first).exists())
+            self.assertEqual((state / second).read_bytes(), b"BBBB")
+
+    def test_provisional_copies_survive_restart_before_server_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, state = Path(directory) / "root", Path(directory) / "state"
+            root.mkdir()
+            source = root / "data.csv"
+            self.assertTrue(begin_local_recovery(state, "eqA"))
+            source.write_bytes(b"A")
+            first = prepare_collection_job(root, "data.csv", "eqA", state)
+            self.assertTrue(begin_local_recovery(state, "eqA"))
+            source.write_bytes(b"B")
+            second = prepare_collection_job(root, "data.csv", "eqA", state)
+            response = Mock()
+            response.json.return_value = {"equipment": "eqA", "files": {"data.csv": 7}}
+            with (
+                patch("recovery.requests.get", return_value=response),
+                patch("recovery.requests.post"),
+            ):
+                recover_local_state(state, "eqA", "http://server", "key", 0)
+            with sqlite3.connect(state / "state.sqlite3") as db:
+                rows = db.execute(
+                    "SELECT id, sequence FROM jobs ORDER BY rowid"
+                ).fetchall()
+            self.assertEqual(rows, [(first, 8), (second, 9)])
+            self.assertEqual((state / first).read_bytes(), b"A")
+            self.assertEqual((state / second).read_bytes(), b"B")
+
     def test_missing_db_reuses_maximum_server_sequence_and_reports_loss(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "root"

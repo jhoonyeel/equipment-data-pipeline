@@ -11,7 +11,7 @@ from pathlib import Path
 import requests
 
 
-def recover_local_state(state_dir, equipment, server, key, interval):
+def begin_local_recovery(state_dir, equipment):
     state_dir.mkdir(parents=True, exist_ok=True)
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", equipment):
         raise ValueError("장비 식별자가 올바르지 않습니다.")
@@ -24,8 +24,19 @@ def recover_local_state(state_dir, equipment, server, key, interval):
                 result = db.execute("PRAGMA quick_check").fetchone()
                 if not result or result[0] != "ok":
                     raise sqlite3.DatabaseError("SQLite 상태 파일 검증 실패")
+                has_recovery = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_state'"
+                ).fetchone()
+                pending = (
+                    has_recovery
+                    and db.execute(
+                        "SELECT 1 FROM recovery_state WHERE equipment=? AND ready=0",
+                        (equipment,),
+                    ).fetchone()
+                )
                 if (
                     not marker.exists()
+                    and not pending
                     and db.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sequences'"
                     ).fetchone()
@@ -34,7 +45,10 @@ def recover_local_state(state_dir, equipment, server, key, interval):
                         (equipment,),
                     ).fetchone()
                 ):
-                    return
+                    return False
+        except sqlite3.OperationalError:
+            # 잠금·권한 문제로 잠시 읽지 못한 DB를 손상으로 오인하지 않는다.
+            raise
         except sqlite3.DatabaseError:
             damaged = True
             suffix = f".damaged-{uuid.uuid4()}"
@@ -45,11 +59,35 @@ def recover_local_state(state_dir, equipment, server, key, interval):
             ):
                 if source.exists():
                     os.replace(source, source.with_name(source.name + suffix))
+    if not marker.exists():
+        temporary = marker.with_name(marker.name + f".{uuid.uuid4()}.tmp")
+        temporary.write_text(
+            json.dumps({"id": str(uuid.uuid4()), "damaged": damaged}), encoding="utf-8"
+        )
+        os.replace(temporary, marker)
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS recovery_state (equipment TEXT PRIMARY KEY, ready INTEGER NOT NULL)"
+        )
+        db.execute(
+            "INSERT INTO recovery_state VALUES (?, 0) ON CONFLICT(equipment) DO UPDATE SET ready=0",
+            (equipment,),
+        )
+    return True
+
+
+def recover_local_state(
+    state_dir, equipment, server, key, interval, *, stop_event=None
+):
+    state_dir.mkdir(parents=True, exist_ok=True)
+    database = state_dir / "state.sqlite3"
+    marker = state_dir / f".recovery-{equipment}.json"
+    if not marker.exists() and not begin_local_recovery(state_dir, equipment):
+        return True
+    marker_data = json.loads(marker.read_text(encoding="utf-8"))
+    incident_id = marker_data["id"]
     headers = {"X-Agent-Key": key}
-    incident_id = str(uuid.uuid4())
-    if marker.exists():
-        incident_id = json.loads(marker.read_text(encoding="utf-8"))["id"]
-    while True:
+    while not (stop_event and stop_event.is_set()):
         try:
             response = requests.get(
                 f"{server}/api/equipment/{equipment}/recovery/",
@@ -68,9 +106,9 @@ def recover_local_state(state_dir, equipment, server, key, interval):
                 )
             ):
                 raise ValueError("서버 복구 정보가 올바르지 않습니다.")
-            if damaged or files or marker.exists():
-                if not marker.exists():
-                    marker.write_text(json.dumps({"id": incident_id}), encoding="utf-8")
+            if stop_event and stop_event.is_set():
+                return False
+            if marker_data.get("damaged") or files:
                 response = requests.post(
                     f"{server}/api/incidents/",
                     headers=headers,
@@ -85,7 +123,10 @@ def recover_local_state(state_dir, equipment, server, key, interval):
                     timeout=10,
                 )
                 response.raise_for_status()
+            if stop_event and stop_event.is_set():
+                return False
             with sqlite3.connect(database) as db:
+                db.execute("BEGIN IMMEDIATE")
                 db.execute(
                     "CREATE TABLE IF NOT EXISTS sequences (equipment TEXT, path TEXT, value INTEGER, PRIMARY KEY(equipment, path))"
                 )
@@ -94,8 +135,35 @@ def recover_local_state(state_dir, equipment, server, key, interval):
                         "INSERT INTO sequences VALUES (?, ?, ?) ON CONFLICT(equipment, path) DO UPDATE SET value=MAX(value, excluded.value)",
                         (equipment, path, sequence),
                     )
+                if db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'"
+                ).fetchone():
+                    provisional = db.execute(
+                        "SELECT id, path FROM jobs WHERE equipment=? AND sequence IS NULL ORDER BY rowid",
+                        (equipment,),
+                    ).fetchall()
+                    for job_id, path in provisional:
+                        previous = db.execute(
+                            "SELECT value FROM sequences WHERE equipment=? AND path=?",
+                            (equipment, path),
+                        ).fetchone()
+                        sequence = (previous[0] if previous else 0) + 1
+                        db.execute(
+                            "INSERT INTO sequences VALUES (?, ?, ?) ON CONFLICT(equipment, path) DO UPDATE SET value=excluded.value",
+                            (equipment, path, sequence),
+                        )
+                        db.execute(
+                            "UPDATE jobs SET sequence=? WHERE id=?", (sequence, job_id)
+                        )
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS recovery_state (equipment TEXT PRIMARY KEY, ready INTEGER NOT NULL)"
+                )
+                db.execute(
+                    "INSERT INTO recovery_state VALUES (?, 1) ON CONFLICT(equipment) DO UPDATE SET ready=1",
+                    (equipment,),
+                )
             marker.unlink(missing_ok=True)
-            return
+            return True
         except requests.RequestException as exc:
             if (
                 isinstance(exc, requests.HTTPError)
@@ -105,4 +173,8 @@ def recover_local_state(state_dir, equipment, server, key, interval):
             ):
                 raise
             print("서버의 파일 순서를 확인하지 못해 다시 시도합니다.", flush=True)
-            time.sleep(max(interval, 0.1))
+            if stop_event:
+                stop_event.wait(max(interval, 0.1))
+            else:
+                time.sleep(max(interval, 0.1))
+    return False
