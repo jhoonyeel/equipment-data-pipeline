@@ -1,9 +1,14 @@
-# OS metadata
+# 운영체제 메타데이터
 .DS_Store
 Thumbs.db
 
-# Runtime equipment data
+# 실행 중 사용하는 장비 데이터
 /T_drive/
 
-# Environment variables
+# 환경 변수
 .env
+# Agent 로컬 상태와 Python 실행 환경
+.agent-state/
+__pycache__/
+*.py[cod]
+.venv/
