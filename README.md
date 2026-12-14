@@ -129,26 +129,9 @@ Django는 수신 파일을 `/data/incoming/`에 저장하고 Redis에 파일 처
 
 ## 검증과 한계
 
-2026-12-14 WSL2 격리 환경에서 Agent 자동 테스트 51개, PostgreSQL 서버 자동 테스트 61개, 대시보드 단위 테스트 14개와 실제 Agent·Chromium 브라우저 테스트 6개가 통과했습니다. 네 장비의 경로와 대표 확장자 27종·확장자 없는 파일의 이력·바이트·롤백도 확인했습니다. 시험 조건과 결과는 [QA 체크리스트](docs/sdd/qa-checklist.md)를 참고하세요.
-
-- CSV·TXT·TMP를 포함해 확장자별 별도 처리 대신 파일 전체를 확보합니다. 읽기 전에 덮어써지거나 삭제되어 확보하지 못한 중간 내용은 복원할 수 없습니다.
-- Agent는 15초마다 상태를 보고하고 대시보드는 10초마다 조회합니다. 서버는 45초 동안 보고가 없으면 연결을 확인할 수 없는 상태로 판단합니다.
-- 격리 환경의 1GiB 전송은 성공했고 보존 바이트도 일치했지만, Agent 메모리 표본 최고치는 약 2,085MiB였습니다. 현재 multipart 전송은 대용량 스트리밍 방식이 아닙니다.
-- 파일별 확보 실패의 상세 화면과 대시보드 페이지네이션은 구현하지 않았습니다. macOS, 실제 장비 100대 환경과 모든 장애 조합은 검증하지 않았습니다.
-
 추가 개선 후보는 [시간 제약으로 미룬 사항](docs/sdd/deferred-improvements.md)에 정리했습니다.
 
-## 디렉터리와 문서
-
-- `agent/`: 장비 Agent와 테스트
-- `server/`: Django Data Server, Celery 작업과 테스트
-- `dashboard/`: 웹 대시보드와 브라우저 테스트
-- `infra/`: PostgreSQL·Redis 설정
-- `scripts/`: 시연·검증 스크립트
-- `fixtures/T_drive/`: 보존하는 원본 샘플
-- `T_drive/`: 실행·시연용 복사본
-
-과제 및 설계 문서:
+## 과제 및 설계 문서
 
 - [원본 과제 명세](docs/references/ASSIGNMENT.md) · [과제 요구사항 해석](docs/assignment-interpretation.md)
 - [과제 목표와 시연](docs/project-goals.md) · [요구사항](docs/sdd/requirements.md)
