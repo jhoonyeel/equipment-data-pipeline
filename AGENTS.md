@@ -6,7 +6,8 @@
 
 - `docs/references/ASSIGNMENT.md`: 원본 과제 명세
 - `docs/assignment-interpretation.md`: 과제 배경과 요구사항에 대한 해석
-- `docs/sdd/design-decisions.md`: 합의한 설계 방향과 검토 중인 후보
+- `docs/sdd/design.md`: 합의한 설계 방향과 선택 근거
+- `docs/sdd/deferred-improvements.md`: 시간 제약으로 미룬 개선·검토 사항
 
 원본 명세를 임의로 수정하지 않는다.
 문서가 충돌하면 원본 명세를 우선한다.

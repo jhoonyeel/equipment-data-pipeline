@@ -45,6 +45,7 @@ cd equipment-data-pipeline
 
 ```bash
 cd dashboard
+
 npm ci
 npm run dev
 ```
@@ -68,7 +69,9 @@ uv run --project agent python agent/run_agents.py --root T_drive
 ```bash
 # 예시 키는 실제 키로 교체합니다. 장비마다 서로 다른 키를 사용하세요.
 export AGENT_CREDENTIALS='{"eqA":"example-key-a","eqB":"example-key-b","eqC":"example-key-c","eqD":"example-key-d","eqE":"example-key-e"}'
+
 docker compose up -d --force-recreate server
+
 uv run --project agent python agent/run_agents.py --root T_drive
 ```
 
@@ -79,8 +82,12 @@ uv run --project agent python agent/run_agents.py --root T_drive
 파일 변경 시연 (별도 터미널에서 실행):
 
 ```bash
+python3 scripts/demo_scenario.py      # Enter로 생성·수정·삭제를 진행하고 대시보드에서 롤백
+
 python3 scripts/demo_file_changes.py  # 다양한 파일과 폴더 변경 시연
+
 python3 scripts/demo_stress.py        # 빠른 파일 변경 부하
+
 python3 scripts/verify_file_formats.py  # 대표 확장자 수집·롤백 검증
 ```
 
@@ -129,10 +136,8 @@ Agent가 인증된 HTTP 요청을 시작하고 Data Server가 이를 수신합�
 | Broker | Redis | 비동기 작업 전달 |
 | Worker | Celery | 서버 파일 저장과 이력 기록 |
 | 데이터베이스·파일 | PostgreSQL·Docker 공유 볼륨 | 작업 상태·이력 및 파일 내용 보존 |
-| 대시보드 | React·TypeScript·Vite | 파일 탐색·이력 조회·롤백·수집 상태 확인 |
+| 대시보드 | React·TypeScript·Vite | 파일 탐색·이력 조회·롤백·파일 처리 상태 확인 |
 | 실행 환경 | Docker Compose | 서버 구성 요소 실행 |
-
-수집 단계별 역할은 [파일 수집의 역할과 자원 사용](docs/guides/collection-processing.md)을 참고하세요.
 
 ## 디렉토리
 
@@ -148,7 +153,7 @@ Agent가 인증된 HTTP 요청을 시작하고 Data Server가 이를 수신합�
 │   └── redis/
 ├── dashboard/             웹 대시보드
 ├── docs/                  프로젝트 문서
-│   ├── guides/            처리 흐름과 용어 설명
+│   ├── terminology.md     프로젝트 용어 설명
 │   ├── references/        원본 과제 명세
 │   └── sdd/               요구사항·설계·검증
 └── T_drive/               실행·시연용 데이터
@@ -160,20 +165,14 @@ GitHub Flow를 사용해 이슈와 작업 브랜치, Pull Request로 변경 사�
 
 ## 문서
 
-- [문서 안내와 관리 기준](docs/guides/document-guide.md): 문서별 역할과 내용을 기록할 위치
-- [개발·실행 안내](docs/_development.md)
 - [원본 과제 명세](docs/references/ASSIGNMENT.md)
 - [과제 요구사항 해석](docs/assignment-interpretation.md)
+- [프로젝트 용어](docs/terminology.md)
 - [과제 목표와 시연](docs/project-goals.md): 달성 목표, 설계 체크포인트와 최종 시연 순서
 - [운영 환경 및 부하 설계 가정](docs/operating-environment.md): 검증되지 않은 시나리오와 검토 기준
-- [수집·관리 시나리오 초안](docs/sdd/scenarios.md)
+- [시스템 동작 흐름](docs/sdd/system-flows.md)
 - [요구사항 초안](docs/sdd/requirements.md)
-- [검증 시나리오 초안](docs/sdd/verification-scenarios.md)
-- [설계 결정과 논의 기록](docs/sdd/design-decisions.md): 현장 파일 변경과 저장 용량을 포함한 수집·저장 방식의 선택과 근거
+- [QA 체크리스트](docs/sdd/qa-checklist.md)
+- [시간 제약으로 미룬 개선·검토 사항](docs/sdd/deferred-improvements.md): 미구현 개선 후보와 추가 검증 사항
 - [시스템 설계](docs/sdd/design.md)
-- [수집 예외·복구 정책](docs/sdd/failure-recovery-policy.md)
-- [수집 예외·복구 검증 시나리오](docs/sdd/failure-recovery-scenarios.md)
-- [파일 수집의 역할과 자원 사용](docs/guides/collection-processing.md)
-- [파일 수집의 예외와 복구 흐름](docs/guides/failure-recovery.md)
-- [프로젝트 용어 메모](docs/guides/terminology.md)
 - [작업 지침](AGENTS.md)
