@@ -6,7 +6,13 @@
 
 ## 실행
 
-저장소를 내려받은 뒤 프로젝트 루트에서 실행합니다.
+### 준비
+
+- Docker와 Docker Compose
+- Python 3.12 이상과 `uv`
+- Node.js와 npm
+
+저장소를 내려받고 프로젝트 루트로 이동합니다.
 
 ```bash
 git clone https://github.com/jhoonyeel/equipment-data-pipeline.git
@@ -39,9 +45,13 @@ cd equipment-data-pipeline
    docker compose up -d --build
    ```
 
+   PostgreSQL, Redis, Django, Celery Worker와 스케줄러가 실행됩니다. Data Server는 `http://127.0.0.1:8000`에서 접근할 수 있습니다. 처음 시작할 때 DB 마이그레이션이 자동으로 적용됩니다.
+
 ### 대시보드와 Agent 실행
 
 대시보드 실행:
+
+별도 터미널에서 실행합니다.
 
 ```bash
 cd dashboard
@@ -50,9 +60,11 @@ npm ci
 npm run dev
 ```
 
-브라우저에서 `http://localhost:5173`에 접속합니다.
+브라우저에서 `http://localhost:5173`을 엽니다. 대시보드 사용자 인증은 이번 과제 범위 밖이므로 신뢰할 수 있는 로컬 시연 환경에서 사용합니다.
 
 장비별 Agent 실행 (프로젝트 루트에서 실행):
+
+프로젝트 루트의 별도 터미널에서 실행합니다.
 
 ```bash
 uv run --project agent python agent/run_agents.py --root T_drive
@@ -139,6 +151,17 @@ Agent가 인증된 HTTP 요청을 시작하고 Data Server가 이를 수신합�
 | 대시보드 | React·TypeScript·Vite | 파일 탐색·이력 조회·롤백·파일 처리 상태 확인 |
 | 실행 환경 | Docker Compose | 서버 구성 요소 실행 |
 
+## 검증과 한계
+
+2026-12-14 WSL2 격리 환경에서 Agent 자동 테스트 51개, PostgreSQL 서버 자동 테스트 61개, 대시보드 단위 테스트 14개와 실제 Agent·Chromium 브라우저 테스트 6개가 통과했습니다. 네 장비의 경로와 대표 확장자 27종·확장자 없는 파일의 이력·바이트·롤백도 확인했습니다. 시험 조건과 결과는 [QA 체크리스트](docs/sdd/qa-checklist.md)를 참고하세요.
+
+- CSV·TXT·TMP를 포함해 확장자별 별도 처리 대신 파일 전체를 확보합니다. 읽기 전에 덮어써지거나 삭제되어 확보하지 못한 중간 내용은 복원할 수 없습니다.
+- Agent는 15초마다 상태를 보고하고 대시보드는 10초마다 조회합니다. 서버는 45초 동안 보고가 없으면 연결을 확인할 수 없는 상태로 판단합니다.
+- 격리 환경의 1GiB 전송은 성공했고 보존 바이트도 일치했지만, Agent 메모리 표본 최고치는 약 2,085MiB였습니다. 현재 multipart 전송은 대용량 스트리밍 방식이 아닙니다.
+- 파일별 확보 실패의 상세 화면과 대시보드 페이지네이션은 구현하지 않았습니다. macOS, 실제 장비 100대 환경과 모든 장애 조합은 검증하지 않았습니다.
+
+추가 개선 후보는 [시간 제약으로 미룬 사항](docs/sdd/deferred-improvements.md)에 정리했습니다.
+
 ## 디렉토리
 
 ```text
@@ -163,16 +186,9 @@ Agent가 인증된 HTTP 요청을 시작하고 Data Server가 이를 수신합�
 
 GitHub Flow를 사용해 이슈와 작업 브랜치, Pull Request로 변경 사항을 관리합니다.
 
-## 문서
+## 과제 및 설계 문서
 
-- [원본 과제 명세](docs/references/ASSIGNMENT.md)
-- [과제 요구사항 해석](docs/assignment-interpretation.md)
-- [프로젝트 용어](docs/terminology.md)
-- [과제 목표와 시연](docs/project-goals.md): 달성 목표, 설계 체크포인트와 최종 시연 순서
-- [운영 환경 및 부하 설계 가정](docs/operating-environment.md): 검증되지 않은 시나리오와 검토 기준
-- [시스템 동작 흐름](docs/sdd/system-flows.md)
-- [요구사항 초안](docs/sdd/requirements.md)
-- [QA 체크리스트](docs/sdd/qa-checklist.md)
-- [시간 제약으로 미룬 개선·검토 사항](docs/sdd/deferred-improvements.md): 미구현 개선 후보와 추가 검증 사항
-- [시스템 설계](docs/sdd/design.md)
-- [작업 지침](AGENTS.md)
+- [원본 과제 명세](docs/references/ASSIGNMENT.md) · [과제 요구사항 해석](docs/assignment-interpretation.md)
+- [과제 목표와 시연](docs/project-goals.md) · [요구사항](docs/sdd/requirements.md)
+- [시스템 설계](docs/sdd/design.md) · [시스템 동작 흐름](docs/sdd/system-flows.md) · [프로젝트 용어](docs/terminology.md)
+- [QA 체크리스트](docs/sdd/qa-checklist.md) · [운영 환경 및 부하 가정](docs/operating-environment.md) · [미룬 개선 사항](docs/sdd/deferred-improvements.md)
