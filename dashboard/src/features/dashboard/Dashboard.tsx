@@ -29,15 +29,15 @@ export function Dashboard() {
   };
 
   return (
-    <div className="grid grid-cols-[230px_minmax(0,1fr)] max-[650px]:block">
-      <aside className="flex flex-col gap-8 bg-brand-1 p-roomy text-[#d9eae4] max-[650px]:block max-[650px]:px-5 max-[650px]:py-3.5">
+    <div className="grid grid-cols-[230px_minmax(0,1fr)] max-[1050px]:block">
+      <aside className="flex flex-col gap-8 bg-brand-1 p-roomy text-[#d9eae4] max-[1050px]:hidden">
         <div className="flex items-center gap-2.5 text-section font-bold tracking-[-0.04em] text-white">
           <span className="grid size-[34px] place-items-center rounded-[9px] bg-white/13">
             <Activity size={20} />
           </span>{' '}
           Lab Archive
         </div>
-        <nav className="max-[650px]:hidden">
+        <nav>
           <div className="mb-3 text-[10px] font-bold tracking-[0.12em] text-[#a5c4b8] uppercase">
             Workspace
           </div>
@@ -45,7 +45,7 @@ export function Dashboard() {
             <LayoutDashboard size={17} /> 데이터 대시보드
           </div>
         </nav>
-        <div className="mt-auto text-caption leading-[1.7] text-[#a5c4b8] max-[650px]:hidden">
+        <div className="mt-auto text-caption leading-[1.7] text-[#a5c4b8]">
           EQUIPMENT DATA SERVER
           <br />
           실험 데이터 수집 · 보관

@@ -38,7 +38,7 @@ services:
     build: ./server
     command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8000"
     environment: &app_environment
-      AGENT_CREDENTIALS: ${AGENT_CREDENTIALS:-}
+      AGENT_CREDENTIALS: '${AGENT_CREDENTIALS:-{"eqA":"local-agent-key","eqB":"local-agent-key-b","eqC":"local-agent-key-c","eqD":"local-agent-key-d"}}'
       AGENT_DEMO_KEY: ${AGENT_DEMO_KEY:-local-agent-key}
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-local-development-only}
       DASHBOARD_TRUSTED_ORIGINS: ${DASHBOARD_TRUSTED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
