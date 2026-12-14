@@ -91,11 +91,15 @@ uv run --project agent python agent/run_agents.py --root T_drive
 
 장비별 Agent는 각자의 상태를 `.agent-state/devices/<장비명>/`에 보관합니다. 기존 단일 Agent가 `.agent-state/`에 남긴 미전송 작업은 자동으로 옮기지 않으므로, 기존 명령으로 해당 작업을 먼저 복구하세요.
 
-파일 변경 시연 (별도 터미널에서 실행):
+시연 영상에서 사용한 스크립트입니다 (별도 터미널에서 실행).
 
 ```bash
-python3 scripts/demo_scenario.py      # Enter로 생성·수정·삭제를 진행하고 대시보드에서 롤백
+python3 scripts/demo_scenario.py
+```
 
+다른 파일 변경 시연과 검증 스크립트도 별도 터미널에서 실행할 수 있습니다.
+
+```bash
 python3 scripts/demo_file_changes.py  # 다양한 파일과 폴더 변경 시연
 
 python3 scripts/demo_stress.py        # 빠른 파일 변경 부하
