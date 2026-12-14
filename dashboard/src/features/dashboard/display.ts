@@ -31,5 +31,9 @@ function group(name: string) {
 
 /** 이름을 문자 그룹 순으로 정렬하고 같은 그룹에서는 한국어 이름순으로 비교한다. */
 export function compare(a: string, b: string) {
-  return group(a) - group(b) || a.localeCompare(b, 'ko', { numeric: true, sensitivity: 'base' });
+  return (
+    group(a) - group(b) ||
+    a.localeCompare(b, 'ko', { numeric: true, sensitivity: 'base' }) ||
+    (a < b ? -1 : a > b ? 1 : 0)
+  );
 }
