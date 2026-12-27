@@ -1,7 +1,8 @@
 {
   "folders": [
-    { "name": "Agent", "path": "agent" },
-    { "name": "Server", "path": "server" },
-    { "name": "Docs", "path": "docs" }
+    { "name": "equipment-data-pipeline", "path": "." },
+    { "name": "agent", "path": "agent" },
+    { "name": "server", "path": "server" },
+    { "name": "docs", "path": "docs" }
   ]
 }
